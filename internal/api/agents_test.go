@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/AmarettoLabs/Doppio/internal/model"
 )
 
 func agentJSON(extra string) string {
@@ -270,6 +272,37 @@ func TestListTasksPages(t *testing.T) {
 	for _, q := range []string{"?limit=0", "?limit=501", "?limit=x", "?offset=-1"} {
 		if _, code := get(q); code != http.StatusBadRequest {
 			t.Errorf("%s: got %d", q, code)
+		}
+	}
+}
+
+func TestEventsByTasks(t *testing.T) {
+	srv, st := newTestServer(t, "")
+	addAgent(t, st, "a1")
+	for i := 0; i < 7; i++ {
+		task, err := st.CreateTask("a1", "manual", fmt.Sprintf("t%d", i), "in", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.AppendEvents("a1", task.ID, []model.Event{{Type: "log", Content: task.Title}})
+		time.Sleep(time.Millisecond)
+	}
+	h := srv.Handler()
+	get := func(q string) ([]model.Event, int) {
+		rec := do(h, "GET", "/api/agents/a1/events"+q, "", "")
+		var evs []model.Event
+		_ = json.Unmarshal(rec.Body.Bytes(), &evs)
+		return evs, rec.Code
+	}
+	if evs, code := get("?tasks=3"); code != 200 || len(evs) != 3 || evs[0].Content != "t4" || evs[2].Content != "t6" {
+		t.Fatalf("tasks=3: %d %+v", code, evs)
+	}
+	if evs, code := get(""); code != 200 || len(evs) != 7 {
+		t.Fatalf("no window: %d %d events", code, len(evs))
+	}
+	for _, q := range []string{"?tasks=0", "?tasks=x", fmt.Sprintf("?tasks=%d", maxTaskPage+1)} {
+		if _, code := get(q); code != 400 {
+			t.Fatalf("%s: got %d, want 400", q, code)
 		}
 	}
 }

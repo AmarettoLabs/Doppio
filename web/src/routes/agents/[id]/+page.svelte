@@ -37,7 +37,19 @@
 		taskShown += PAGE;
 		loadingOlder = true;
 		await load();
+		// The stream replays only the newest tasks' logs; fetch the older ones.
+		try {
+			addEvents(await api.taskEvents(id, taskShown));
+		} catch (e) {
+			error = String(e instanceof Error ? e.message : e);
+		}
 		loadingOlder = false;
+	}
+
+	function showFewer() {
+		taskShown = PAGE;
+		load();
+		streamKey++; // reconnect: the replay holds only the newest tasks' logs
 	}
 
 	$effect(() => {
@@ -46,20 +58,47 @@
 		return () => clearInterval(t);
 	});
 
-	// live event stream (SSE); the server replays the backlog on (re)connect,
-	// so dedupe by event id before appending
+	// live event stream (SSE); the server replays the newest tasks' logs on
+	// (re)connect, so dedupe by event id. Incoming events are queued and
+	// applied once per animation frame: re-rendering (and re-scrolling) the
+	// stream for every single event of a replay freezes the page.
 	const seenIds = new Set<number>();
+	let queued: AgentEvent[] = [];
+	let frame = 0;
+	let streamKey = $state(0);
+
+	function addEvents(list: AgentEvent[]) {
+		for (const ev of list) {
+			if (seenIds.has(ev.id)) continue;
+			seenIds.add(ev.id);
+			queued.push(ev);
+		}
+		if (queued.length && !frame) frame = requestAnimationFrame(flushEvents);
+	}
+
+	function flushEvents() {
+		frame = 0;
+		const batch = queued;
+		queued = [];
+		const last = events.length ? events[events.length - 1].id : 0;
+		const merged = [...events, ...batch];
+		// Older tasks' logs (Load older) arrive after newer events.
+		if (batch.some((ev) => ev.id < last)) merged.sort((a, b) => a.id - b.id);
+		events = merged;
+	}
+
 	$effect(() => {
+		streamKey; // track: Show fewer reconnects
 		events = [];
 		seenIds.clear();
+		queued = [];
 		const es = new EventSource(`/api/agents/${id}/stream`);
-		es.onmessage = (m) => {
-			const ev = JSON.parse(m.data) as AgentEvent;
-			if (seenIds.has(ev.id)) return;
-			seenIds.add(ev.id);
-			events = [...events, ev];
+		es.onmessage = (m) => addEvents([JSON.parse(m.data) as AgentEvent]);
+		return () => {
+			es.close();
+			cancelAnimationFrame(frame);
+			frame = 0;
 		};
-		return () => es.close();
 	});
 
 	// auto-scroll the stream
@@ -224,7 +263,7 @@
 					</button>
 				{/if}
 				{#if taskShown > PAGE}
-					<button class="ghost" onclick={() => { taskShown = PAGE; load(); }}>Show fewer</button>
+					<button class="ghost" onclick={showFewer}>Show fewer</button>
 				{/if}
 			</div>
 		{/if}

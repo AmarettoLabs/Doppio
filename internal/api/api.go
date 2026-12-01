@@ -945,10 +945,22 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, t)
 }
 
+// handleEvents returns the agent's events: with ?tasks=N those of its newest
+// N tasks (and the loose ones since), otherwise those after ?since=<id>.
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if v := r.URL.Query().Get("tasks"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > maxTaskPage {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("tasks must be between 1 and %d", maxTaskPage))
+			return
+		}
+		writeJSON(w, http.StatusOK, s.store.RecentEvents(id, n))
+		return
+	}
 	var since int64
 	fmt.Sscanf(r.URL.Query().Get("since"), "%d", &since)
-	writeJSON(w, http.StatusOK, s.store.EventsSince(r.PathValue("id"), since))
+	writeJSON(w, http.StatusOK, s.store.EventsSince(id, since))
 }
 
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
@@ -971,7 +983,9 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "data: %s\n\n", b)
 		flusher.Flush()
 	}
-	for _, ev := range s.store.EventsSince(id, 0) {
+	// Replay only the newest tasks' events; the page loads older ones on
+	// request (GET /events?tasks=N).
+	for _, ev := range s.store.RecentEvents(id, defaultTaskPage) {
 		send(ev)
 	}
 	ch := s.broker.subscribe(id)

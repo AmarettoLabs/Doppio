@@ -1,9 +1,12 @@
 package store
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/AmarettoLabs/Doppio/internal/model"
 )
 
 func TestWorkingAgents(t *testing.T) {
@@ -89,5 +92,106 @@ func TestTaskRetention(t *testing.T) {
 	s = s2
 	if got := strings.Join(titles("a1"), " "); got != "queued:failed f4:done" {
 		t.Fatalf("after finish: %s", got)
+	}
+}
+
+func TestTaskEventsFollowTaskRetention(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func(title string) string {
+		t.Helper()
+		task, err := s.CreateTask("a1", "manual", title, "in", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.ClaimNextTask("a1")
+		s.AppendEvents("a1", task.ID, []model.Event{{Type: "log", Content: title}})
+		if err := s.FinishTask(task.ID, "done", "", ""); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Millisecond)
+		return task.ID
+	}
+	contents := func() string {
+		var out []string
+		for _, e := range s.EventsSince("a1", 0) {
+			out = append(out, e.Content)
+		}
+		return strings.Join(out, " ")
+	}
+	run("t1")
+	s.AppendEvents("a1", "", []model.Event{{Type: "log", Content: "check"}})
+	run("t2")
+	run("t3")
+
+	// Keeping two tasks drops the oldest task's events with it.
+	if err := s.SetTaskRetention(2); err != nil {
+		t.Fatal(err)
+	}
+	if got := contents(); got != "check t2 t3" {
+		t.Fatalf("after cap: %q", got)
+	}
+	// A later finish prunes the next oldest task and its events.
+	run("t4")
+	if got := contents(); got != "check t3 t4" {
+		t.Fatalf("after finish: %q", got)
+	}
+
+	// Loose events (no task) are capped on their own.
+	for i := 0; i < keepLooseEvents+3; i++ {
+		s.AppendEvents("a1", "", []model.Event{{Type: "log", Content: "poll"}})
+	}
+	loose := 0
+	for _, e := range s.EventsSince("a1", 0) {
+		if e.TaskID == "" {
+			loose++
+		}
+	}
+	if loose != keepLooseEvents {
+		t.Fatalf("loose events: got %d, want %d", loose, keepLooseEvents)
+	}
+}
+
+func TestRecentEvents(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, title := range []string{"t1", "t2", "t3"} {
+		s.AppendEvents("a1", "", []model.Event{{Type: "log", Content: "before " + title}})
+		time.Sleep(time.Millisecond)
+		task, err := s.CreateTask("a1", "manual", title, "in", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, task.ID)
+		time.Sleep(time.Millisecond)
+	}
+	for i, id := range ids {
+		s.AppendEvents("a1", id, []model.Event{{Type: "log", Content: fmt.Sprintf("t%d", i+1)}})
+	}
+	s.AppendEvents("a1", "", []model.Event{{Type: "log", Content: "after"}})
+	s.AppendEvents("a2", "", []model.Event{{Type: "log", Content: "other agent"}})
+	contents := func(n int) string {
+		var out []string
+		for _, e := range s.RecentEvents("a1", n) {
+			out = append(out, e.Content)
+		}
+		return strings.Join(out, " ")
+	}
+	// The newest two tasks, plus loose events since the older of them.
+	if got := contents(2); got != "before t3 t2 t3 after" {
+		t.Fatalf("2 tasks: %q", got)
+	}
+	// Asking for at least as many tasks as exist returns everything.
+	want := "before t1 before t2 before t3 t1 t2 t3 after"
+	if got := contents(3); got != want {
+		t.Fatalf("3 tasks: %q", got)
+	}
+	if got := contents(0); got != want {
+		t.Fatalf("all: %q", got)
 	}
 }

@@ -2043,6 +2043,7 @@ def build_engine_home(run):
     link = os.path.join(home, ".vibe")
     if not os.path.lexists(link):
         os.symlink(VIBE_STATE, link)
+    prepare_skills(run, home, agent.get("engine") or "doppio")
     chown_to_engine(home)
     return home
 
@@ -3159,7 +3160,7 @@ def matching_skills(skills, task):
         yield skill
 
 
-def prepare_skills(run, engine):
+def prepare_skills(run, home, engine):
     try:
         skills = list(matching_skills(run.mgr.skills(), run.task))
     except Exception:
@@ -3169,7 +3170,7 @@ def prepare_skills(run, engine):
         run.emit("log", "Skills: none")
         return
 
-    root = os.path.join(run.engine_home(), SKILL_DIRS[engine])
+    root = os.path.join(home, SKILL_DIRS[engine])
     files, descriptions = {}, []
     for skill in skills:
         name = skill["name"]
@@ -3182,12 +3183,10 @@ def prepare_skills(run, engine):
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "x", encoding="utf-8") as f:
                 f.write(content)
-            chown_to_engine(path, recursive=False)
             os.chmod(path, 0o444)
             files[path] = content
         entry = os.path.join(root, name, "SKILL.md")
         descriptions.append(f"- {name}: {skill['description']} ({entry})")
-    chown_to_engine(root)
     run.skill_dir = root
     if engine == "doppio":
         run.skill_files = files
@@ -3242,7 +3241,7 @@ def run_task(mgr, agent, system, t):
         mgr.finish(tid, "failed", error=msg)
         return "failed"
     try:
-        prepare_skills(run, engine_name)
+        run.engine_home()
         res = engine(run)
     except TaskTimeout as e:
         res = EngineResult("error", error=str(e))

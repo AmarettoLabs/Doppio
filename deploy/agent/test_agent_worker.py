@@ -2489,8 +2489,14 @@ class SkillDeliveryTest(unittest.TestCase):
             with self.subTest(engine=engine):
                 run = w.TaskRun(self.mgr, {"engine": engine}, "", self.task, "Prompt", self.tmp)
                 try:
-                    w.prepare_skills(run, engine)
-                    home = run.engine_home()
+                    def hand_over(home):
+                        root = os.path.join(home, location, self.skill["name"])
+                        for filename in self.skill["files"]:
+                            self.assertEqual(os.stat(os.path.join(root, filename)).st_mode & 0o777, 0o444)
+
+                    with unittest.mock.patch.object(w, "chown_to_engine", side_effect=hand_over) as chown:
+                        home = run.engine_home()
+                    chown.assert_called_once_with(home)
                     root = os.path.join(home, location)
                     self.assertEqual(run.skill_dir, root)
                     for filename, expected in self.skill["files"].items():

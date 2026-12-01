@@ -2625,6 +2625,31 @@ class GiteaFindItemsTest(GiteaPatched):
         self.assertEqual(sorted((i["number"], i["_kind"], i["_trigger"]) for i in items),
                          [(7, "issues", "mentions"), (8, "pull_requests", "mentions")])
 
+    def test_a_plain_issue_with_a_null_pull_request_key_stays_an_issue(self):
+        # Gitea includes "pull_request": null on plain issues, so the key's
+        # presence says nothing: its value does.
+        issue = dict(G_ISSUE, pull_request=None)
+        self.use({
+            r"/repos/o/r/issues\?state=open&type=issues&assigned_by=bot.*": gt_pages(dict(issue)),
+            r"/repos/o/r/issues\?state=open&mentioned_by=bot.*": gt_pages(dict(issue)),
+        })
+        items = w.find_git_items(gitea_agent(triggers=["assigned_issues", "mentions"]))
+        self.assertEqual(sorted((i["number"], i["_kind"], i["_trigger"]) for i in items),
+                         [(7, "issues", "assigned_issues"), (7, "issues", "mentions")])
+
+    def test_null_reviewer_and_assignee_lists_do_not_break_the_scan(self):
+        # Gitea sends null (not []) when a PR has no reviewers or assignees.
+        pr = dict(G_PR, requested_reviewers=None, assignees=None)
+        self.use({r"/repos/o/r/pulls\?state=open.*": gt_pages(pr)})
+        items = w.find_git_items(gitea_agent(triggers=["review_requests", "assigned_prs"]))
+        self.assertEqual(items, [])
+
+    def test_reviewer_and_assignee_logins_match_case_insensitively(self):
+        pr = dict(G_PR, requested_reviewers=[{"login": "Bot"}], assignees=[{"login": "BOT"}])
+        self.use({r"/repos/o/r/pulls\?state=open.*": gt_pages(pr)})
+        items = w.find_git_items(gitea_agent(triggers=["review_requests", "assigned_prs"]))
+        self.assertEqual(sorted(i["_trigger"] for i in items), ["assigned_prs", "review_requests"])
+
     def test_review_requests_and_assigned_prs_are_matched_client_side(self):
         pr = dict(G_PR, requested_reviewers=[{"login": "bot"}], assignees=[{"login": "bot"}])
         other = dict(G_PR, number=9, requested_reviewers=[{"login": "peer"}], assignees=[])

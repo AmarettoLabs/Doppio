@@ -622,8 +622,9 @@ def find_git_items(agent, mgr=None):
                     for it in gt_list(agent, path):
                         if it.get("state") != "open":
                             continue
-                        # The issues endpoint returns PRs too; they carry pull_request.
-                        it["_kind"] = "pull_requests" if "pull_request" in it else "issues"
+                        # The issues endpoint returns PRs too; they carry a
+                        # pull_request object, plain issues carry null.
+                        it["_kind"] = "pull_requests" if it.get("pull_request") else "issues"
                         it["_trigger"] = trigger
                         it["_repo"] = repo
                         items.append(it)
@@ -634,10 +635,12 @@ def find_git_items(agent, mgr=None):
             if triggers & {"review_requests", "assigned_prs"}:
                 try:
                     for p in gt_list(agent, f"/repos/{repo}/pulls?state=open"):
-                        reviewers = {r.get("login") for r in p.get("requested_reviewers", [])}
-                        assignees = {a.get("login") for a in p.get("assignees", [])}
-                        for trigger, hit in (("review_requests", login in reviewers),
-                                             ("assigned_prs", login in assignees)):
+                        # Gitea sends null (not []) when a PR has no reviewers
+                        # or assignees, and logins match case-insensitively.
+                        reviewers = [r.get("login") for r in p.get("requested_reviewers") or []]
+                        assignees = [a.get("login") for a in p.get("assignees") or []]
+                        for trigger, hit in (("review_requests", any(same_login(r, login) for r in reviewers)),
+                                             ("assigned_prs", any(same_login(a, login) for a in assignees))):
                             if hit and trigger in triggers:
                                 items.append(dict(p, _kind="pull_requests", _repo=repo, _trigger=trigger))
                 except Exception as e:

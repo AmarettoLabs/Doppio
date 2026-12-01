@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { tick } from 'svelte';
 	import { page } from '$app/state';
 	import { api, TRIGGERS, type AgentEvent, type AgentView, type Task } from '#lib/api';
 	import AgentSkills from '#lib/AgentSkills.svelte';
@@ -7,7 +8,8 @@
 	let agent = $state<AgentView | null>(null);
 	const PAGE = 5;
 	let tasks = $state<Task[]>([]);
-	let taskTotal = $state(0);
+	let taskTotal = $state(0); // saved (running or finished) tasks
+	let taskQueued = $state(0); // queued tasks: always listed, not counted
 	let taskShown = $state(PAGE); // newest N; "Load older" adds a page
 	let loadingOlder = $state(false);
 	let events = $state<AgentEvent[]>([]);
@@ -27,6 +29,7 @@
 			const p = await api.tasks(id, 0, taskShown);
 			tasks = p.tasks;
 			taskTotal = p.total;
+			taskQueued = p.queued;
 			error = '';
 		} catch (e) {
 			error = String(e instanceof Error ? e.message : e);
@@ -34,39 +37,106 @@
 	}
 
 	async function loadOlder() {
-		taskShown += PAGE;
+		// Fetch the logs of the newest tasks including the next page first,
+		// and widen the table only once they arrive, so a failed fetch leaves
+		// Load older there to retry. The stream replays only the newest
+		// tasks' logs.
+		const shown = taskShown + PAGE;
+		const generation = streamGeneration;
 		loadingOlder = true;
-		await load();
-		loadingOlder = false;
+		try {
+			const older = await api.taskEvents(id, shown);
+			if (generation === streamGeneration) {
+				taskShown = shown;
+				addEvents(older);
+				await load();
+			}
+		} catch (e) {
+			error = String(e instanceof Error ? e.message : e);
+		} finally {
+			loadingOlder = false;
+		}
 	}
 
+	function showFewer() {
+		taskShown = PAGE;
+		load();
+		streamGeneration++; // drop an older-log request still in flight
+		streamKey++; // reconnect: the replay holds only the newest tasks' logs
+	}
+
+	let shownFor = ''; // the agent taskShown belongs to
 	$effect(() => {
+		// Another agent's page starts again at one page of tasks, matching
+		// the stream's replay.
+		if (id !== shownFor) {
+			shownFor = id;
+			taskShown = PAGE;
+		}
 		load();
 		const t = setInterval(load, 5000);
 		return () => clearInterval(t);
 	});
 
-	// live event stream (SSE); the server replays the backlog on (re)connect,
-	// so dedupe by event id before appending
+	// live event stream (SSE); the server replays the newest tasks' logs on
+	// (re)connect, so dedupe by event id. Incoming events are queued and
+	// applied once per animation frame: re-rendering (and re-scrolling) the
+	// stream for every single event of a replay freezes the page.
 	const seenIds = new Set<number>();
+	let queued: AgentEvent[] = [];
+	let frame = 0;
+	let streamKey = $state(0);
+	// Bumped whenever the stream resets (another agent, Show fewer): an older
+	// log request started before then is discarded when it returns.
+	let streamGeneration = 0;
+
+	function addEvents(list: AgentEvent[]) {
+		for (const ev of list) {
+			if (seenIds.has(ev.id)) continue;
+			seenIds.add(ev.id);
+			queued.push(ev);
+		}
+		if (queued.length && !frame) frame = requestAnimationFrame(flushEvents);
+	}
+
+	function flushEvents() {
+		frame = 0;
+		const batch = queued;
+		queued = [];
+		const merged = [...events, ...batch];
+		// Older tasks' logs (Load older) can arrive after newer events, also
+		// within one batch: sort unless the batch already continues in order.
+		let last = events.length ? events[events.length - 1].id : 0;
+		let ordered = true;
+		for (const ev of batch) {
+			if (ev.id < last) ordered = false;
+			last = ev.id;
+		}
+		if (!ordered) merged.sort((a, b) => a.id - b.id);
+		// Follow new lines only when already at the bottom, and not when
+		// older logs (Load older) were added above: the reader is looking at
+		// something else then.
+		const el = streamEl;
+		const follow = ordered && (!el || el.scrollHeight - el.scrollTop - el.clientHeight < 40);
+		events = merged;
+		if (follow) tick().then(() => streamEl && (streamEl.scrollTop = streamEl.scrollHeight));
+	}
+
 	$effect(() => {
+		streamKey; // track: Show fewer reconnects
+		streamGeneration++;
 		events = [];
 		seenIds.clear();
+		queued = [];
 		const es = new EventSource(`/api/agents/${id}/stream`);
-		es.onmessage = (m) => {
-			const ev = JSON.parse(m.data) as AgentEvent;
-			if (seenIds.has(ev.id)) return;
-			seenIds.add(ev.id);
-			events = [...events, ev];
+		es.onmessage = (m) => addEvents([JSON.parse(m.data) as AgentEvent]);
+		return () => {
+			es.close();
+			cancelAnimationFrame(frame);
+			frame = 0;
 		};
-		return () => es.close();
 	});
 
-	// auto-scroll the stream
-	$effect(() => {
-		events.length; // track
-		if (streamEl) streamEl.scrollTop = streamEl.scrollHeight;
-	});
 
 	const filtered = $derived(
 		events.filter((e) => {
@@ -196,7 +266,7 @@
 	</div>
 
 	<h2>Tasks</h2>
-	{#if taskTotal === 0}
+	{#if taskTotal === 0 && taskQueued === 0}
 		<p class="muted">No tasks yet.</p>
 	{:else}
 		<div class="table-wrap">
@@ -217,14 +287,14 @@
 		</div>
 		{#if taskTotal > PAGE}
 			<div class="row pager">
-				<span class="muted">{tasks.length} of {taskTotal}</span>
-				{#if tasks.length < taskTotal}
+				<span class="muted">{tasks.length - taskQueued} of {taskTotal}{taskQueued ? ` (+${taskQueued} queued)` : ''}</span>
+				{#if tasks.length - taskQueued < taskTotal}
 					<button class="ghost" onclick={loadOlder} disabled={loadingOlder || taskShown >= 500}>
 						{#if loadingOlder}<span class="spinner"></span>Loading…{:else}Load older{/if}
 					</button>
 				{/if}
 				{#if taskShown > PAGE}
-					<button class="ghost" onclick={() => { taskShown = PAGE; load(); }}>Show fewer</button>
+					<button class="ghost" onclick={showFewer}>Show fewer</button>
 				{/if}
 			</div>
 		{/if}

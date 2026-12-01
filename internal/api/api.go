@@ -443,7 +443,9 @@ type broker struct {
 func newBroker() *broker { return &broker{subs: map[string]map[chan model.Event]struct{}{}} }
 
 func (b *broker) subscribe(agentID string) chan model.Event {
-	ch := make(chan model.Event, 256)
+	// Room for what a busy task logs while a new page's replay is still
+	// being sent: publish drops events for a full channel.
+	ch := make(chan model.Event, 4096)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.subs[agentID] == nil {
@@ -815,7 +817,9 @@ func (s *Server) start(id string) (*model.Agent, int, error) {
 	a.RestartPending = false
 	a.UpdatedAt = time.Now().UTC()
 	_ = s.store.UpsertAgent(a)
-	s.store.AppendEvents(id, "", []model.Event{{Type: "status", Content: "container started: " + cid[:12]}})
+	for _, ev := range s.store.AppendEvents(id, "", []model.Event{{Type: "status", Content: "container started: " + cid[:12]}}) {
+		s.broker.publish(id, ev)
+	}
 	// A fresh worker means in-flight tasks lost their context: requeue them.
 	for _, t := range s.store.RequeueRunningTasksFor(id) {
 		evs := s.store.AppendEvents(id, t.ID, []model.Event{{Type: "status", Content: "task requeued: agent restarted, context starts fresh"}})
@@ -823,7 +827,6 @@ func (s *Server) start(id string) (*model.Agent, int, error) {
 			s.broker.publish(id, ev)
 		}
 	}
-	s.broker.publish(id, model.Event{AgentID: id, Type: "status", Content: "container started"})
 	return a, http.StatusOK, nil
 }
 
@@ -870,10 +873,13 @@ const (
 	maxTaskPage     = 500
 )
 
-// taskPage is one page of an agent's tasks, newest first; Total counts them all.
+// taskPage is one page of an agent's saved (running or finished) tasks,
+// after all its queued (pending) ones: queued tasks are always listed and
+// don't count towards the page or the total, matching the event stream.
 type taskPage struct {
 	Tasks  []*model.Task `json:"tasks"`
-	Total  int           `json:"total"`
+	Total  int           `json:"total"`  // saved tasks
+	Queued int           `json:"queued"` // queued tasks, all in Tasks
 	Limit  int           `json:"limit"`
 	Offset int           `json:"offset"`
 }
@@ -896,10 +902,17 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 		}
 		offset = n
 	}
-	all := s.store.TasksFor(r.PathValue("id"))
-	page := taskPage{Tasks: []*model.Task{}, Total: len(all), Limit: limit, Offset: offset}
-	if offset < len(all) {
-		page.Tasks = all[offset:min(offset+limit, len(all))]
+	var queued, saved []*model.Task
+	for _, t := range s.store.TasksFor(r.PathValue("id")) {
+		if t.Status == "pending" {
+			queued = append(queued, t)
+		} else {
+			saved = append(saved, t)
+		}
+	}
+	page := taskPage{Tasks: append([]*model.Task{}, queued...), Total: len(saved), Queued: len(queued), Limit: limit, Offset: offset}
+	if offset < len(saved) {
+		page.Tasks = append(page.Tasks, saved[offset:min(offset+limit, len(saved))]...)
 	}
 	writeJSON(w, http.StatusOK, page)
 }
@@ -945,10 +958,24 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, t)
 }
 
+// handleEvents returns the agent's events: with ?tasks=N those of its newest
+// N saved tasks plus its queued ones (and the loose ones since), otherwise
+// those after ?since=<id>.
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	q := r.URL.Query()
+	if v := q.Get("tasks"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > maxTaskPage {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("tasks must be between 1 and %d", maxTaskPage))
+			return
+		}
+		writeJSON(w, http.StatusOK, s.store.TaskEvents(id, n))
+		return
+	}
 	var since int64
-	fmt.Sscanf(r.URL.Query().Get("since"), "%d", &since)
-	writeJSON(w, http.StatusOK, s.store.EventsSince(r.PathValue("id"), since))
+	fmt.Sscanf(q.Get("since"), "%d", &since)
+	writeJSON(w, http.StatusOK, s.store.EventsSince(id, since))
 }
 
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
@@ -971,17 +998,25 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "data: %s\n\n", b)
 		flusher.Flush()
 	}
-	for _, ev := range s.store.EventsSince(id, 0) {
-		send(ev)
-	}
+	// Subscribe before taking the snapshot, so an event appended in between
+	// is in one or the other; a live event the replay already sent is
+	// skipped. The replay holds only the newest tasks' events; the page loads
+	// older ones on request (GET /events?tasks=N).
 	ch := s.broker.subscribe(id)
 	defer s.broker.unsubscribe(id, ch)
+	sent := map[int64]bool{}
+	for _, ev := range s.store.TaskEvents(id, defaultTaskPage) {
+		send(ev)
+		sent[ev.ID] = true
+	}
 	for {
 		select {
 		case <-r.Context().Done():
 			return
 		case ev := <-ch:
-			send(ev)
+			if !sent[ev.ID] {
+				send(ev)
+			}
 		}
 	}
 }

@@ -1,13 +1,18 @@
 package api
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/AmarettoLabs/Doppio/internal/model"
 )
 
 func agentJSON(extra string) string {
@@ -235,7 +240,12 @@ func TestListTasksPages(t *testing.T) {
 	srv, st := newTestServer(t, "")
 	addAgent(t, st, "a1")
 	for i := 0; i < 25; i++ {
-		if _, err := st.CreateTask("a1", "manual", fmt.Sprintf("t%d", i), "in", ""); err != nil {
+		task, err := st.CreateTask("a1", "manual", fmt.Sprintf("t%d", i), "in", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.ClaimNextTask("a1")
+		if err := st.FinishTask(task.ID, "done", "", ""); err != nil {
 			t.Fatal(err)
 		}
 		time.Sleep(time.Millisecond) // distinct CreatedAt, so newest-first is stable
@@ -267,9 +277,111 @@ func TestListTasksPages(t *testing.T) {
 	if p.Total != 25 || p.Tasks == nil || len(p.Tasks) != 0 {
 		t.Fatalf("past the end: %+v", p)
 	}
+	// Queued tasks are always listed first and don't count.
+	for _, title := range []string{"q1", "q2"} {
+		if _, err := st.CreateTask("a1", "manual", title, "in", ""); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	p, _ = get("")
+	if p.Total != 25 || p.Queued != 2 || len(p.Tasks) != 2+defaultTaskPage ||
+		p.Tasks[0].Title != "q2" || p.Tasks[1].Title != "q1" || p.Tasks[2].Title != "t24" {
+		t.Fatalf("with queued: total %d, queued %d, %d tasks", p.Total, p.Queued, len(p.Tasks))
+	}
+	p, _ = get("?offset=40")
+	if len(p.Tasks) != 2 || p.Tasks[0].Title != "q2" {
+		t.Fatalf("queued past the end: %d tasks", len(p.Tasks))
+	}
 	for _, q := range []string{"?limit=0", "?limit=501", "?limit=x", "?offset=-1"} {
 		if _, code := get(q); code != http.StatusBadRequest {
 			t.Errorf("%s: got %d", q, code)
 		}
+	}
+}
+
+func TestEventsByTasks(t *testing.T) {
+	srv, st := newTestServer(t, "")
+	addAgent(t, st, "a1")
+	for i := 0; i < 7; i++ {
+		task, err := st.CreateTask("a1", "manual", fmt.Sprintf("t%d", i), "in", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.ClaimNextTask("a1")
+		st.AppendEvents("a1", task.ID, []model.Event{{Type: "log", Content: task.Title}})
+		if err := st.FinishTask(task.ID, "done", "", ""); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	h := srv.Handler()
+	get := func(q string) ([]model.Event, int) {
+		rec := do(h, "GET", "/api/agents/a1/events"+q, "", "")
+		var evs []model.Event
+		_ = json.Unmarshal(rec.Body.Bytes(), &evs)
+		return evs, rec.Code
+	}
+	if evs, code := get("?tasks=3"); code != 200 || len(evs) != 3 || evs[0].Content != "t4" || evs[2].Content != "t6" {
+		t.Fatalf("tasks=3: %d %+v", code, evs)
+	}
+	if evs, code := get(""); code != 200 || len(evs) != 7 {
+		t.Fatalf("no window: %d %d events", code, len(evs))
+	}
+	for _, q := range []string{"?tasks=0", "?tasks=x", fmt.Sprintf("?tasks=%d", maxTaskPage+1)} {
+		if _, code := get(q); code != 400 {
+			t.Fatalf("%s: got %d, want 400", q, code)
+		}
+	}
+}
+
+func TestStreamReplaysOnceAndPassesLiveEvents(t *testing.T) {
+	srv, st := newTestServer(t, "")
+	addAgent(t, st, "a1")
+	task, err := st.CreateTask("a1", "manual", "t", "in", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayed := st.AppendEvents("a1", task.ID, []model.Event{{Type: "log", Content: "replayed"}})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "GET", ts.URL+"/api/agents/a1/stream", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	lines := bufio.NewScanner(resp.Body)
+	next := func() string {
+		t.Helper()
+		for lines.Scan() {
+			if c, ok := strings.CutPrefix(lines.Text(), "data: "); ok {
+				var ev model.Event
+				if err := json.Unmarshal([]byte(c), &ev); err != nil {
+					t.Fatal(err)
+				}
+				return ev.Content
+			}
+		}
+		t.Fatalf("stream ended: %v", lines.Err())
+		return ""
+	}
+	if got := next(); got != "replayed" {
+		t.Fatalf("replay: %q", got)
+	}
+	// The replayed event again (as if published during the replay) is
+	// skipped; a new stored event and one outside the replay window pass.
+	srv.broker.publish("a1", replayed[0])
+	for _, ev := range st.AppendEvents("a1", "", []model.Event{{Type: "status", Content: "container started"}}) {
+		srv.broker.publish("a1", ev)
+	}
+	srv.broker.publish("a1", model.Event{AgentID: "a1", Type: "log", Content: "older"}) // ID 0: never stored
+	if got := next(); got != "container started" {
+		t.Fatalf("live: %q", got)
+	}
+	if got := next(); got != "older" {
+		t.Fatalf("outside the replay: %q", got)
 	}
 }

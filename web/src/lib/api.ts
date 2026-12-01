@@ -236,10 +236,11 @@ const json = (method: string) => (body: unknown) => ({
 	body: JSON.stringify(body)
 });
 
-/** One page of an agent's tasks, newest first; total counts them all. */
+/** Every queued task, then one page of saved (running or finished) ones, newest first. */
 export interface TaskPage {
-	tasks: Task[];
-	total: number;
+	tasks: Task[]; // every queued task, then one page of saved ones
+	total: number; // saved (running or finished) tasks
+	queued: number;
 	limit: number;
 	offset: number;
 }
@@ -271,7 +272,8 @@ export const api = {
 		req<TaskPage>(`/api/agents/${id}/tasks?offset=${offset}&limit=${limit}`),
 	createTask: (id: string, input: string, title?: string) =>
 		req<Task>(`/api/agents/${id}/tasks`, json('POST')({ input, title })),
-	events: (id: string, since = 0) => req<AgentEvent[]>(`/api/agents/${id}/events?since=${since}`),
+	// Events of the agent's newest `tasks` tasks, plus the loose ones since.
+	taskEvents: (id: string, tasks: number) => req<AgentEvent[]>(`/api/agents/${id}/events?tasks=${tasks}`),
 	accountKinds: () => req<AccountKindInfo[]>('/api/account-kinds'),
 	accounts: () => req<AccountView[]>('/api/accounts'),
 	account: (id: string) => req<AccountView>(`/api/accounts/${id}`),

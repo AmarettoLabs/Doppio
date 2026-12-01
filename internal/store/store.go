@@ -33,37 +33,50 @@ type Store struct {
 	dir       string
 	path      string
 	data      Data
-	keep      int // max events kept per agent; 0 = unlimited
-	keepTasks int // max finished tasks kept per agent; 0 = unlimited
+	keepTasks int // max finished tasks kept per agent (1..MaxTaskRetention; 0 until SetTaskRetention)
 }
+
+// MaxTaskRetention is the most finished tasks an agent keeps: Doppio is a
+// development tool, and older history isn't worth the disk (git has it).
+const MaxTaskRetention = 50
+
+// keepLooseEvents caps the events not tied to a task (git checks, container
+// restarts) kept per agent. A task's own events live as long as the task.
+const keepLooseEvents = 500
+
+// keepTaskEvents caps the events kept per task: a runaway task (huge build
+// output) keeps its newest lines instead of growing the store without limit.
+const keepTaskEvents = 1000
 
 // Dir is the directory the store was opened in (secrets live under it).
 func (s *Store) Dir() string { return s.dir }
 
-// SetEventRetention caps how many events are kept per agent (0 = unlimited).
-// The oldest events are pruned on append.
-func (s *Store) SetEventRetention(keep int) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.keep = keep
-}
-
 // SetTaskRetention caps how many finished (done/failed) tasks are kept per
-// agent (0 = unlimited) and prunes the oldest right away. Pending and running
-// tasks are never pruned. Later finishes prune as they happen.
+// agent (1..MaxTaskRetention; the server refuses other values, and the store
+// clamps them into that range) and prunes the oldest right away, together
+// with their events; it also trims every task's log to keepTaskEvents.
+// Pending and running tasks are never pruned. Later finishes prune as they
+// happen.
 func (s *Store) SetTaskRetention(keep int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.keepTasks = keep
+	s.keepTasks = min(max(keep, 1), MaxTaskRetention)
 	agents := map[string]bool{}
 	for _, t := range s.data.Tasks {
 		agents[t.AgentID] = true
 	}
+	for _, e := range s.data.Events {
+		agents[e.AgentID] = true
+	}
 	pruned := false
 	for id := range agents {
-		if s.pruneTasksLocked(id) {
-			pruned = true
-		}
+		tasks := s.pruneTasksLocked(id)
+		events := s.pruneEventsLocked(id)
+		pruned = pruned || tasks || events
+	}
+	// Logs stored before the per-task cap existed (or under a higher one).
+	if s.trimTaskEventsLocked() {
+		pruned = true
 	}
 	if !pruned {
 		return nil
@@ -71,10 +84,41 @@ func (s *Store) SetTaskRetention(keep int) error {
 	return s.saveLocked()
 }
 
+// pruneEventsLocked drops an agent's events whose task no longer exists and
+// all but the newest keepLooseEvents of those not tied to a task, reporting
+// whether it dropped any.
+func (s *Store) pruneEventsLocked(agentID string) bool {
+	loose := 0
+	for _, e := range s.data.Events {
+		if e.AgentID == agentID && e.TaskID == "" {
+			loose++
+		}
+	}
+	dropLoose := max(0, loose-keepLooseEvents)
+	kept := make([]model.Event, 0, len(s.data.Events))
+	for _, e := range s.data.Events {
+		if e.AgentID == agentID {
+			if e.TaskID == "" && dropLoose > 0 {
+				dropLoose--
+				continue
+			}
+			if e.TaskID != "" && s.data.Tasks[e.TaskID] == nil {
+				continue
+			}
+		}
+		kept = append(kept, e)
+	}
+	if len(kept) == len(s.data.Events) {
+		return false
+	}
+	s.data.Events = kept
+	return true
+}
+
 // pruneTasksLocked drops an agent's oldest finished tasks beyond keepTasks,
 // reporting whether it dropped any.
 func (s *Store) pruneTasksLocked(agentID string) bool {
-	if s.keepTasks <= 0 {
+	if s.keepTasks <= 0 { // SetTaskRetention not called: keep everything
 		return false
 	}
 	var finished []*model.Task
@@ -305,7 +349,9 @@ func (s *Store) FinishTask(id, status, output, errMsg string) error {
 	t.Output = output
 	t.Error = errMsg
 	t.FinishedAt = &now
-	s.pruneTasksLocked(t.AgentID)
+	if s.pruneTasksLocked(t.AgentID) {
+		s.pruneEventsLocked(t.AgentID)
+	}
 	return s.saveLocked()
 }
 
@@ -313,6 +359,13 @@ func (s *Store) FinishTask(id, status, output, errMsg string) error {
 func (s *Store) AppendEvents(agentID, taskID string, evs []model.Event) []model.Event {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if taskID != "" {
+		// A late event for a pruned (or another agent's) task: drop it
+		// rather than keep a log line no task owns.
+		if t := s.data.Tasks[taskID]; t == nil || t.AgentID != agentID {
+			return []model.Event{}
+		}
+	}
 	out := make([]model.Event, 0, len(evs))
 	for i := range evs {
 		ev := evs[i]
@@ -328,28 +381,65 @@ func (s *Store) AppendEvents(agentID, taskID string, evs []model.Event) []model.
 		s.data.Events = append(s.data.Events, ev)
 		out = append(out, ev)
 	}
-	if s.keep > 0 {
-		count := 0
-		for _, e := range s.data.Events {
-			if e.AgentID == agentID {
-				count++
-			}
-		}
-		if count > s.keep {
-			drop := count - s.keep
-			trimmed := make([]model.Event, 0, len(s.data.Events))
-			for _, e := range s.data.Events {
-				if e.AgentID == agentID && drop > 0 {
-					drop--
-					continue
-				}
-				trimmed = append(trimmed, e)
-			}
-			s.data.Events = trimmed
-		}
+	if taskID == "" {
+		s.pruneEventsLocked(agentID)
+	} else {
+		s.pruneTaskEventsLocked(taskID)
 	}
 	_ = s.saveLocked()
 	return out
+}
+
+// trimTaskEventsLocked drops every task's oldest events beyond
+// keepTaskEvents in one pass, reporting whether it dropped any.
+func (s *Store) trimTaskEventsLocked() bool {
+	drop := map[string]int{}
+	for _, e := range s.data.Events {
+		if e.TaskID != "" {
+			drop[e.TaskID]++
+		}
+	}
+	over := false
+	for id, n := range drop {
+		drop[id] = n - keepTaskEvents
+		over = over || n > keepTaskEvents
+	}
+	if !over {
+		return false
+	}
+	kept := make([]model.Event, 0, len(s.data.Events))
+	for _, e := range s.data.Events {
+		if e.TaskID != "" && drop[e.TaskID] > 0 {
+			drop[e.TaskID]--
+			continue
+		}
+		kept = append(kept, e)
+	}
+	s.data.Events = kept
+	return true
+}
+
+// pruneTaskEventsLocked drops a task's oldest events beyond keepTaskEvents.
+func (s *Store) pruneTaskEventsLocked(taskID string) {
+	count := 0
+	for _, e := range s.data.Events {
+		if e.TaskID == taskID {
+			count++
+		}
+	}
+	drop := count - keepTaskEvents
+	if drop <= 0 {
+		return
+	}
+	kept := make([]model.Event, 0, len(s.data.Events)-drop)
+	for _, e := range s.data.Events {
+		if e.TaskID == taskID && drop > 0 {
+			drop--
+			continue
+		}
+		kept = append(kept, e)
+	}
+	s.data.Events = kept
 }
 
 // RequeueRunningTasks marks tasks stuck in "running" as pending again (their
@@ -378,6 +468,44 @@ func (s *Store) requeueRunning(agentID string) []*model.Task {
 	}
 	if len(out) > 0 {
 		_ = s.saveLocked()
+	}
+	return out
+}
+
+// TaskEvents returns the events of the agent's newest n saved tasks
+// (running or finished, by creation time) and of all its queued (pending)
+// ones, which don't count towards n, plus its events not tied to a task since
+// the oldest of those n. With n saved tasks or fewer (or n <= 0) it returns
+// every event of its tasks and every loose one.
+func (s *Store) TaskEvents(agentID string, n int) []model.Event {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var saved []*model.Task
+	ids := map[string]bool{}
+	for _, t := range s.data.Tasks {
+		if t.AgentID != agentID {
+			continue
+		}
+		if t.Status == "pending" {
+			ids[t.ID] = true
+		} else {
+			saved = append(saved, t)
+		}
+	}
+	sort.Slice(saved, func(i, j int) bool { return saved[i].CreatedAt.After(saved[j].CreatedAt) })
+	var from time.Time // loose events since then; zero = all
+	if n > 0 && len(saved) > n {
+		from = saved[n-1].CreatedAt
+		saved = saved[:n]
+	}
+	for _, t := range saved {
+		ids[t.ID] = true
+	}
+	out := make([]model.Event, 0)
+	for _, e := range s.data.Events {
+		if e.AgentID == agentID && (ids[e.TaskID] || e.TaskID == "" && !e.TS.Before(from)) {
+			out = append(out, e)
+		}
 	}
 	return out
 }

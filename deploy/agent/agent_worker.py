@@ -868,6 +868,28 @@ def last_request_actor(agent, it):
     return ""
 
 
+def gitea_reviewed_after_request(agent, it):
+    """True when the agent's latest review on the PR is newer than the latest
+    review request for it. Gitea keeps a reviewer in requested_reviewers after
+    they reviewed (GitHub drops them there), so without this every new head
+    SHA would look like a fresh review request."""
+    repo, num = it["_repo"], item_number(it)
+    login = normalize_login(agent.get("gitLogin"))
+    reviewed = ""
+    for r in gt_list(agent, f"/repos/{repo}/pulls/{num}/reviews"):
+        if same_login((r.get("user") or {}).get("login"), login):
+            reviewed = max(reviewed, r.get("submitted_at") or "")
+    if not reviewed:
+        return False
+    requested = ""
+    for e in gt_list(agent, f"/repos/{repo}/issues/{num}/timeline"):
+        if e.get("type") == "review_request" and not e.get("removed_assignee") \
+                and same_login((e.get("assignee") or {}).get("login"), login):
+            requested = max(requested, e.get("created_at") or "")
+    # Both times come from the same server, in the same format.
+    return bool(requested) and reviewed > requested
+
+
 def owner_requested(agent, it, since=""):
     """(ok, reason): whether the owner asked for this work. Assignments and
     review requests must have been made by the owner; a mention must be
@@ -1228,6 +1250,16 @@ def check_git_items(mgr, agent, state, state_path, now):
                 mgr.emit("log", f"ignoring {ref}: {why}")
             continue
         ignored.pop(ref, None)
+        if trigger == "review_requests" and agent.get("gitProvider") == "gitea":
+            try:
+                already = gitea_reviewed_after_request(agent, it)
+            except Exception as e:
+                mgr.emit("error", f"could not check the agent's reviews on {ref}: {e}")
+                already = False
+            if already:
+                # Not marked handled, so a later review request (a timeline
+                # entry newer than the agent's review) is still picked up.
+                continue
         handled.add(ref)
         try:
             kind = TRIGGER_KIND[trigger]

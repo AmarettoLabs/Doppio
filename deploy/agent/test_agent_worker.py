@@ -2713,6 +2713,34 @@ class GiteaCheckItemsTest(GiteaPatched):
         self.assertEqual([(t["kind"], t["source"]) for t in mgr.tasks],
                          [("assigned", "gitea:o/r#issues:7@assigned")])
 
+    def test_a_review_newer_than_the_latest_request_is_not_repeated(self):
+        # Gitea keeps the agent in requested_reviewers after it reviewed, so a
+        # new head SHA must not become a new review task on its own.
+        req = {"type": "review_request", "assignee": {"login": "bot"}, "user": {"login": "boss"},
+               "created_at": "2026-11-05T09:00:00Z"}
+        pr = dict(G_PR, requested_reviewers=[{"login": "bot"}])
+        review = {"id": 3, "user": {"login": "bot"}, "state": "COMMENT", "body": "",
+                  "submitted_at": "2026-11-05T10:00:00Z"}
+        routes = {
+            r"/repos/o/r/pulls\?state=open.*": gt_pages(pr),
+            r"/repos/o/r/issues/8/timeline.*": gt_pages(req),
+            r"/repos/o/r/pulls/8/reviews\?.*": gt_pages(review),
+            r"/repos/o/r/issues/8/comments.*": gt_pages(),
+        }
+        self.use(routes)
+        mgr, state = MgrStub(), {"baseline": "2026-11-01T00:00:00Z"}
+        a = gitea_agent(triggers=["review_requests"])
+        path = os.path.join(WS_DIR, "gitea-state.json")
+        w.check_git_items(mgr, a, state, path, "now")
+        self.assertEqual(mgr.tasks, [])  # reviewed after the request: no task
+        # A request newer than the agent's review (here on a new head SHA) is work again.
+        self.use({**routes,
+                  r"/repos/o/r/pulls\?state=open.*": gt_pages(dict(pr, head=dict(pr["head"], sha="newsha1234567890"))),
+                  r"/repos/o/r/issues/8/timeline.*": gt_pages(req, dict(req, created_at="2026-11-05T11:00:00Z"))})
+        w.check_git_items(mgr, a, state, path, "now")
+        self.assertEqual([(t["kind"], t["source"]) for t in mgr.tasks],
+                         [("review", "gitea:o/r#pull_requests:8@newsha123456")])
+
 
 class GiteaCommentsTest(GiteaPatched):
     def pr(self):

@@ -2554,3 +2554,340 @@ class SkillDeliveryTest(unittest.TestCase):
         self.assertIn(("log", "Warning: could not fetch skills; running without skills"), self.mgr.events)
         self.assertEqual(self.mgr.skills.call_count, 2)
         self.assertEqual(os.listdir(self.engine_root), [])
+
+
+# ---------- Gitea ----------
+
+GITEA = "https://gitea.example.com"
+GITEA_API = GITEA + "/api/v1"
+
+
+def gitea_agent(**kw):
+    a = {"gitProvider": "gitea", "gitBaseURL": GITEA, "gitLogin": "bot", "ownerLogin": "boss",
+         "gitToken": "t", "gitRepos": [REPO], "pollSeconds": 60}
+    a.update(kw)
+    return a
+
+
+class FakeGitea:
+    """Answers gt_req from a {path-regex: response} table; records calls."""
+
+    def __init__(self, routes):
+        self.routes = routes
+        self.calls = []
+
+    def __call__(self, agent, method, path, body=None):
+        self.calls.append((method, path, body))
+        for pat, resp in self.routes.items():
+            if re.fullmatch(pat, path):
+                return resp(path) if callable(resp) else resp
+        if "page=" in path:
+            return []
+        raise AssertionError(f"unexpected request {method} {GITEA_API + path}")
+
+
+class GiteaPatched(unittest.TestCase):
+    def use(self, routes):
+        fake = FakeGitea(routes)
+        orig = w.gt_req
+        w.gt_req = fake
+        self.addCleanup(setattr, w, "gt_req", orig)
+        return fake
+
+
+def gt_pages(*items):
+    return lambda path: list(items) if "page=1" in path else []
+
+
+G_ISSUE = {"number": 7, "state": "open", "title": "Add CI", "body": "please",
+           "html_url": GITEA + "/o/r/issues/7", "updated_at": "2026-11-05T10:00:00Z",
+           "created_at": "2026-11-05T09:00:00Z", "user": {"login": "boss"}}
+G_PR = {"number": 8, "state": "open", "title": "Fix", "body": "", "html_url": GITEA + "/o/r/pulls/8",
+        "updated_at": "2026-11-05T10:00:00Z", "created_at": "2026-11-05T09:00:00Z", "user": {"login": "boss"},
+        "head": {"sha": "abcdef1234567890", "ref": "fix", "repo": {"full_name": "o/r"}}, "base": {"ref": "main"}}
+
+
+class GiteaFindItemsTest(GiteaPatched):
+    def test_assigned_issues_come_from_assigned_by(self):
+        fake = self.use({
+            r"/repos/o/r/issues\?state=open&type=issues&assigned_by=bot.*": gt_pages(dict(G_ISSUE)),
+        })
+        items = w.find_git_items(gitea_agent(triggers=["assigned_issues"]))
+        self.assertEqual([(i["number"], i["_kind"], i["_trigger"]) for i in items],
+                         [(7, "issues", "assigned_issues")])
+        self.assertEqual([c[1] for c in fake.calls],
+                         ["/repos/o/r/issues?state=open&type=issues&assigned_by=bot&limit=50&page=1"])
+
+    def test_mentions_listing_marks_prs_by_the_pull_request_key(self):
+        pr_as_issue = dict(G_PR, pull_request={"url": GITEA_API + "/repos/o/r/pulls/8"})
+        self.use({r"/repos/o/r/issues\?state=open&mentioned_by=bot.*": gt_pages(dict(G_ISSUE), pr_as_issue)})
+        items = w.find_git_items(gitea_agent(triggers=["mentions"]))
+        self.assertEqual(sorted((i["number"], i["_kind"], i["_trigger"]) for i in items),
+                         [(7, "issues", "mentions"), (8, "pull_requests", "mentions")])
+
+    def test_review_requests_and_assigned_prs_are_matched_client_side(self):
+        pr = dict(G_PR, requested_reviewers=[{"login": "bot"}], assignees=[{"login": "bot"}])
+        other = dict(G_PR, number=9, requested_reviewers=[{"login": "peer"}], assignees=[])
+        self.use({r"/repos/o/r/pulls\?state=open.*": gt_pages(pr, other)})
+        items = w.find_git_items(gitea_agent(triggers=["review_requests", "assigned_prs"]))
+        self.assertEqual(sorted(i["_trigger"] for i in items), ["assigned_prs", "review_requests"])
+        # The listing's head SHA keys review requests (a new push is new work).
+        review = [i for i in items if i["_trigger"] == "review_requests"][0]
+        self.assertEqual(w.work_ref(gitea_agent(), review), "gitea:o/r#pull_requests:8@abcdef123456")
+
+
+class GiteaOwnerGateTest(GiteaPatched):
+    def it(self, base, trigger):
+        return dict(base, _repo=REPO, _kind="pull_requests" if "pull_request" in base else "issues",
+                    _trigger=trigger)
+
+    def test_assignment_by_owner_only(self):
+        assigned = lambda who, removed=False: {"type": "assignees", "assignee": {"login": "bot"},
+                                                "user": {"login": who}, "removed_assignee": removed}
+        self.use({r"/repos/o/r/issues/7/timeline.*": gt_pages(assigned("peer"), assigned("Boss"))})
+        self.assertEqual(w.owner_requested(gitea_agent(), self.it(G_ISSUE, "assigned_issues")), (True, ""))
+        self.use({r"/repos/o/r/issues/7/timeline.*": gt_pages(assigned("boss"), assigned("peer"))})
+        ok, why = w.owner_requested(gitea_agent(), self.it(G_ISSUE, "assigned_issues"))
+        self.assertFalse(ok)
+        self.assertIn("assigned by peer", why)
+
+    def test_a_removal_does_not_count_as_the_request(self):
+        removed = {"type": "assignees", "assignee": {"login": "bot"}, "user": {"login": "boss"},
+                   "removed_assignee": True}
+        self.use({r"/repos/o/r/issues/7/timeline.*": gt_pages(removed)})
+        ok, why = w.owner_requested(gitea_agent(), self.it(G_ISSUE, "assigned_issues"))
+        self.assertFalse(ok)
+        self.assertIn("someone else", why)
+
+    def test_review_request_by_owner(self):
+        req = lambda who, removed=False: {"type": "review_request", "assignee": {"login": "bot"},
+                                          "user": {"login": who}, "removed_assignee": removed}
+        pr = dict(G_PR, pull_request={})
+        self.use({r"/repos/o/r/issues/8/timeline.*": gt_pages(req("peer"))})
+        ok, why = w.owner_requested(gitea_agent(), self.it(pr, "review_requests"))
+        self.assertFalse(ok)
+        self.assertIn("review requested by peer", why)
+        # A withdrawn request (removed) does not count; the earlier one does.
+        self.use({r"/repos/o/r/issues/8/timeline.*": gt_pages(req("boss"), req("peer", removed=True))})
+        self.assertTrue(w.owner_requested(gitea_agent(), self.it(pr, "review_requests"))[0])
+
+
+class GiteaCheckItemsTest(GiteaPatched):
+    def test_owner_assignment_becomes_a_task_once(self):
+        assigned = {"type": "assignees", "assignee": {"login": "bot"}, "user": {"login": "boss"}}
+        self.use({
+            r"/repos/o/r/issues\?state=open&type=issues&assigned_by=bot.*": gt_pages(dict(G_ISSUE)),
+            r"/repos/o/r/issues/7/timeline.*": gt_pages(assigned),
+            r"/repos/o/r/issues/7/comments.*": gt_pages(),
+        })
+        mgr, state = MgrStub(), {"baseline": "2026-11-01T00:00:00Z"}
+        a = gitea_agent(triggers=["assigned_issues"])
+        path = os.path.join(WS_DIR, "gitea-state.json")
+        w.check_git_items(mgr, a, state, path, "now")
+        w.check_git_items(mgr, a, state, path, "now")  # second pass: nothing new
+        self.assertEqual([(t["kind"], t["source"]) for t in mgr.tasks],
+                         [("assigned", "gitea:o/r#issues:7@assigned")])
+
+
+class GiteaCommentsTest(GiteaPatched):
+    def pr(self):
+        return dict(G_PR, pull_request={}, _repo=REPO, _kind="pull_requests")
+
+    def routes(self):
+        return {
+            r"/repos/o/r/issues/8/comments.*": gt_pages(
+                {"user": {"login": "boss"}, "body": "hi", "created_at": "2026-11-05T09:00:00Z"},
+                {"user": {"login": "peer"}, "body": "not the owner", "created_at": "2026-11-05T09:30:00Z"}),
+            r"/repos/o/r/pulls/8/reviews\?.*": gt_pages(
+                {"id": 5, "user": {"login": "boss"}, "state": "REQUEST_CHANGES", "body": "fix x",
+                 "submitted_at": "2026-11-05T10:00:00Z"},
+                {"id": 6, "user": {"login": "peer"}, "state": "COMMENT", "body": "", "submitted_at": ""}),
+            r"/repos/o/r/pulls/8/reviews/5/comments.*": gt_pages(
+                {"user": {"login": "peer"}, "body": "on this line", "created_at": "2026-11-05T10:01:00Z",
+                 "path": "a.py", "position": 3}),
+            r"/repos/o/r/pulls/8/reviews/6/comments.*": gt_pages(),
+        }
+
+    def test_recent_comments_include_reviews_and_their_line_comments(self):
+        self.use(self.routes())
+        self.assertEqual(w.recent_comments(gitea_agent(), self.pr()), [
+            ("boss", "hi"),
+            ("peer", "not the owner"),  # recent comments are context, not owner-only
+            ("boss", "[review: request_changes] fix x"),
+            ("peer", "[on a.py:3] on this line"),
+        ])
+
+    def test_owner_activity_reads_comments_reviews_and_review_comments(self):
+        self.use(self.routes())
+        self.assertEqual(w.owner_activity(gitea_agent(), self.pr()), [
+            ("2026-11-05T09:00:00Z", "hi"),
+            ("2026-11-05T10:00:00Z", "fix x"),
+        ])
+
+
+class GiteaPostTest(GiteaPatched):
+    def test_post_comment(self):
+        gt = self.use({r"/repos/o/r/issues/7/comments": {}})
+        w.post_comment(gitea_agent(), "gitea:o/r#issues:7@x", "hello")
+        self.assertEqual(gt.calls, [("POST", "/repos/o/r/issues/7/comments", {"body": "hello"})])
+
+    def test_post_review_maps_the_event_to_giteas_names(self):
+        gt = self.use({r"/repos/o/r/pulls/8/reviews": {"id": 1}})
+        src = "gitea:o/r#pull_requests:8@abc"
+        self.assertEqual(w.post_review(gitea_agent(), src, "All good.\nVERDICT: approve"), "APPROVED")
+        self.assertEqual(gt.calls, [("POST", "/repos/o/r/pulls/8/reviews",
+                                     {"body": "All good.", "event": "APPROVED"})])
+        gt.calls.clear()
+        w.post_review(gitea_agent(), src, "Fix.\nVERDICT: request changes")
+        self.assertEqual(gt.calls[-1][2], {"body": "Fix.", "event": "REQUEST_CHANGES"})
+
+    def test_refused_approval_falls_back_to_a_comment_review(self):
+        calls = []
+
+        def reviews(path):
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("HTTP 422: can not approve your own pull request")
+            return {"id": 2}
+        gt = self.use({r"/repos/o/r/pulls/8/reviews": reviews})
+        self.assertEqual(w.post_review(gitea_agent(), "gitea:o/r#pull_requests:8@abc", "Fine.\nVERDICT: approve"),
+                         "COMMENT")
+        self.assertEqual([c[2]["event"] for c in gt.calls], ["APPROVED", "COMMENT"])
+
+
+class GiteaLabelTest(GiteaPatched):
+    SRC = "gitea:o/r#issues:84@2026-11-17T03:26:49Z"
+
+    def test_labels_add_by_name_and_remove_by_id(self):
+        gt = self.use({
+            r"/repos/o/r/labels.*": gt_pages({"id": 1, "name": "ready"}, {"id": 2, "name": "in-progress"},
+                                             {"id": 3, "name": "blocked"}, {"id": 9, "name": "bug"}),
+            r"/repos/o/r/issues/84": {"labels": [{"id": 1, "name": "ready"}, {"id": 9, "name": "bug"}]},
+            r"/repos/o/r/issues/84/labels.*": [],
+        })
+        self.assertEqual(w.repo_status_labels(gitea_agent(), "o/r"),
+                         {"ready": "ready", "in-progress": "in-progress", "blocked": "blocked"})
+        self.assertEqual(w.set_status(gitea_agent(), self.SRC, "in-progress"), "in-progress")
+        changes = [(m, p, b) for m, p, b in gt.calls if m in ("POST", "DELETE")]
+        self.assertEqual(changes, [("POST", "/repos/o/r/issues/84/labels", {"labels": ["in-progress"]}),
+                                   ("DELETE", "/repos/o/r/issues/84/labels/1", None)])
+
+
+class GiteaCiTest(GiteaPatched):
+    def test_combined_statuses_with_warning_counted_as_failed(self):
+        def status(path):
+            if "page=1" not in path:
+                return {"total_count": 2, "statuses": []}
+            return {"total_count": 2, "statuses": [
+                {"context": "ci/build", "status": "success", "description": "ok"},
+                {"context": "ci/lint", "status": "warning", "description": "2 warnings"},
+            ]}
+        gt = self.use({r"/repos/o/r/commits/d+/status.*": status})
+        text = w.ci_results(gitea_agent(), "gitea", "o/r", {"head": {"sha": "d" * 40}})
+        self.assertIn("2 checks, 1 failed, 1 passed", text)
+        self.assertIn("- ci/lint: warning (2 warnings)", text)
+        self.assertEqual(gt.calls, [("GET", "/repos/o/r/commits/" + "d" * 40 + "/status?limit=50&page=1", None)])
+
+    def test_statuses_are_paged_by_total_count_at_50(self):
+        pages = {
+            "1": {"total_count": 51, "statuses": [{"context": f"s{i:02d}", "status": "success"} for i in range(50)]},
+            "2": {"total_count": 51, "statuses": [{"context": "s-late", "status": "failure"}]},
+        }
+        gt = self.use({r"/repos/o/r/commits/d+/status.*": lambda p: pages.get(p.rsplit("page=", 1)[1],
+                                                                                {"total_count": 51, "statuses": []})})
+        text = w.ci_results(gitea_agent(), "gitea", "o/r", {"head": {"sha": "d" * 40}})
+        self.assertIn("51 checks, 1 failed, 50 passed", text)
+        self.assertIn("- s-late: failure", text)
+        self.assertNotIn("incomplete", text)
+        self.assertEqual(len(gt.calls), 2)  # stops once total_count is reached
+        self.assertIn("limit=50&page=2", gt.calls[1][1])
+
+
+class GiteaMiscTest(GiteaPatched):
+    def test_open_pr_for_branch_matches_head_ref_and_repo(self):
+        pr = dict(G_PR, head={"ref": "bot/7-add-ci", "sha": "x", "repo": {"full_name": "o/r"}})
+        fork = dict(G_PR, number=9, html_url=GITEA + "/o/r/pulls/9",
+                    head={"ref": "bot/7-add-ci", "sha": "y", "repo": {"full_name": "someone/r"}})
+        self.use({r"/repos/o/r/pulls\?state=open.*": gt_pages(fork, pr)})
+        self.assertEqual(w.open_pr_for_branch(gitea_agent(), "o/r", "bot/7-add-ci"), GITEA + "/o/r/pulls/8")
+
+    def test_create_pr_posts_to_pulls_like_github(self):
+        gt = self.use({r"/repos/o/r/pulls": {"html_url": GITEA + "/o/r/pulls/8"}})
+        t = {"id": "t", "kind": "assigned", "source": "gitea:o/r#issues:7@x"}
+        run = w.TaskRun(MgrStub(), gitea_agent(), "sys", t, "p", WS_DIR)
+        out = w.execute_tool(run, "create_pr", {"repo": "o/r", "head": "bot/7-x", "base": "main",
+                                                "title": "T", "body": "B"})
+        self.assertEqual(out, "PR created: " + GITEA + "/o/r/pulls/8")
+        self.assertEqual(gt.calls, [("POST", "/repos/o/r/pulls",
+                                     {"title": "T", "head": "bot/7-x", "base": "main", "body": "B"})])
+
+    def test_clone_url_keeps_the_whole_base_url(self):
+        self.assertEqual(w.clone_url(gitea_agent(), "o/r"), GITEA + "/o/r.git")
+        self.assertEqual(w.clone_url(gitea_agent(gitBaseURL="https://example.com/gitea/"), "o/r"),
+                         "https://example.com/gitea/o/r.git")
+
+    def test_item_closed_for_merged_and_closed_items(self):
+        for fields, want in (({}, ""), ({"state": "closed", "merged": True}, "merged"),
+                             ({"state": "closed"}, "closed")):
+            self.use({r"/repos/o/r/pulls/8": dict(G_PR, **fields)})
+            self.assertEqual(REAL_ITEM_CLOSED(gitea_agent(), {"source": "gitea:o/r#pull_requests:8@abc"}),
+                             want, fields)
+
+    def test_pr_link_re_matches_gitea_pull_urls(self):
+        self.assertEqual(w.split_status("Opened " + GITEA + "/o/r/pulls/9")[1], "needs-review")
+        self.assertEqual(w.split_status("Nothing to link.")[1], "question")
+
+    def test_root_credential_store_uses_login_and_token_as_password(self):
+        with tempfile.TemporaryDirectory() as home:
+            with unittest.mock.patch.dict(os.environ, {"HOME": home}):
+                w.setup_git(gitea_agent())
+            with open(os.path.join(home, ".git-credentials")) as f:
+                self.assertIn("https://bot:t@gitea.example.com", f.read())
+
+    def test_engine_home_credential_for_gitea(self):
+        t = {"id": "t", "kind": "assigned", "source": "gitea:o/r#issues:7@x"}
+        run = w.TaskRun(MgrStub(), gitea_agent(), "sys", t, "p", WS_DIR)
+        try:
+            with open(os.path.join(run.engine_home(), ".git-credentials")) as f:
+                self.assertIn("https://bot:t@gitea.example.com", f.read())
+        finally:
+            w.cleanup_engine_home(run)
+
+    def test_engine_envs_set_gitea_token_on_push_tasks_only(self):
+        t = {"id": "t", "kind": "assigned", "source": "gitea:o/r#issues:7@x"}
+        run = w.TaskRun(MgrStub(), gitea_agent(), "sys", t, "p", WS_DIR)
+        t2 = {"id": "t2", "kind": "review", "source": "gitea:o/r#pull_requests:8@abc"}
+        run2 = w.TaskRun(MgrStub(), gitea_agent(), "sys", t2, "p", WS_DIR)
+        try:
+            self.assertEqual(w.vibe_env(run).get("GITEA_TOKEN"), "t")
+            self.assertEqual(w.qwen_env(run, "https://llm", "k").get("GITEA_TOKEN"), "t")
+            self.assertEqual(w.codex_env(run).get("GITEA_TOKEN"), "t")
+            self.assertIsNone(w.codex_env(run2).get("GITEA_TOKEN"))
+        finally:
+            w.cleanup_engine_home(run)
+            w.cleanup_engine_home(run2)
+
+    def test_cli_playbook_opens_the_pr_with_curl(self):
+        # A CLI engine on Gitea gets the curl line with the base URL filled in.
+        # prepare_task runs against a real (local, bare) origin, like
+        # PrepareTaskTest.
+        tmp = tempfile.mkdtemp(prefix="doppio-gitea-origin-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        seed = os.path.join(tmp, "seed")
+        sh("git", "init", "-q", "-b", "main", seed)
+        with open(os.path.join(seed, "README.md"), "w") as f:
+            f.write("# r\n")
+        sh("git", "add", "-A", cwd=seed)
+        sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init", cwd=seed)
+        origin = os.path.join(tmp, "r.git")
+        sh("git", "clone", "-q", "--bare", seed, origin)
+        orig = w.clone_url
+        w.clone_url = lambda agent, repo: origin
+        self.addCleanup(setattr, w, "clone_url", orig)
+        shutil.rmtree(os.path.join(WS_DIR, "repos"), ignore_errors=True)
+        self.use({r"/repos/o/r/issues/7": {"title": "Add CI"}, r"/repos/o/r/pulls\?state=open.*": gt_pages()})
+        text = w.prepare_task(gitea_agent(engine="vibe"),
+                              {"id": "t1", "kind": "assigned", "source": "gitea:o/r#issues:7@assigned"})
+        self.assertIn(GITEA + "/api/v1/repos/o/r/pulls", text)
+        self.assertIn("GITEA_TOKEN", text)
+        self.assertIn("Closes #7", text)

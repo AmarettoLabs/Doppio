@@ -1979,12 +1979,14 @@ def setup_git(agent):
         if agent.get("gitProvider") == "github":
             entries.append(f"https://x-access-token:{tok}@github.com")
         elif agent.get("gitProvider") == "gitlab":
-            host = urllib.parse.urlparse(agent.get("gitBaseURL") or "https://gitlab.com").netloc
-            entries.append(f"https://oauth2:{tok}@{host}")
+            # The credential store matches on the scheme, so take it from
+            # the base URL (a self-hosted http:// server works too).
+            u = urllib.parse.urlparse(agent.get("gitBaseURL") or "https://gitlab.com")
+            entries.append(f"{u.scheme or 'https'}://oauth2:{tok}@{u.netloc}")
         elif agent.get("gitProvider") == "gitea":
-            # Gitea takes the token as the password.
-            host = urllib.parse.urlparse(agent.get("gitBaseURL") or "").netloc
-            entries.append(f"https://{login}:{tok}@{host}")
+            # Gitea takes the token as the password; same scheme rule.
+            u = urllib.parse.urlparse(agent.get("gitBaseURL") or "")
+            entries.append(f"{u.scheme or 'https'}://{login}:{tok}@{u.netloc}")
         if entries:
             with open(cred, "w") as f:
                 f.write("\n".join(entries) + "\n")
@@ -2211,12 +2213,14 @@ def build_engine_home(run):
     if can_push(run.task) and agent.get("gitToken"):
         tok = agent["gitToken"]
         if agent.get("gitProvider") == "gitlab":
-            host = urllib.parse.urlparse(agent.get("gitBaseURL") or "https://gitlab.com").netloc
-            entry = f"https://oauth2:{tok}@{host}"
+            # The credential store matches on the scheme, so take it from
+            # the base URL (a self-hosted http:// server works too).
+            u = urllib.parse.urlparse(agent.get("gitBaseURL") or "https://gitlab.com")
+            entry = f"{u.scheme or 'https'}://oauth2:{tok}@{u.netloc}"
         elif agent.get("gitProvider") == "gitea":
-            # Gitea takes the token as the password.
-            host = urllib.parse.urlparse(agent.get("gitBaseURL") or "").netloc
-            entry = f"https://{login}:{tok}@{host}"
+            # Gitea takes the token as the password; same scheme rule.
+            u = urllib.parse.urlparse(agent.get("gitBaseURL") or "")
+            entry = f"{u.scheme or 'https'}://{login}:{tok}@{u.netloc}"
         else:
             entry = f"https://x-access-token:{tok}@github.com"
         p = os.path.join(home, ".git-credentials")

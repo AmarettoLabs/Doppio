@@ -2869,12 +2869,30 @@ class GiteaMiscTest(GiteaPatched):
             with open(os.path.join(home, ".git-credentials")) as f:
                 self.assertIn("https://bot:t@gitea.example.com", f.read())
 
+    def test_root_credential_scheme_follows_the_base_url(self):
+        # Git's credential store matches on the scheme, so an http:// base
+        # URL (port included) must get an http:// entry.
+        with tempfile.TemporaryDirectory() as home:
+            with unittest.mock.patch.dict(os.environ, {"HOME": home}):
+                w.setup_git(gitea_agent(gitBaseURL="http://gitea.local:3000"))
+            with open(os.path.join(home, ".git-credentials")) as f:
+                self.assertIn("http://bot:t@gitea.local:3000", f.read())
+
     def test_engine_home_credential_for_gitea(self):
         t = {"id": "t", "kind": "assigned", "source": "gitea:o/r#issues:7@x"}
         run = w.TaskRun(MgrStub(), gitea_agent(), "sys", t, "p", WS_DIR)
         try:
             with open(os.path.join(run.engine_home(), ".git-credentials")) as f:
                 self.assertIn("https://bot:t@gitea.example.com", f.read())
+        finally:
+            w.cleanup_engine_home(run)
+
+    def test_engine_home_credential_scheme_follows_the_base_url(self):
+        t = {"id": "t", "kind": "assigned", "source": "gitea:o/r#issues:7@x"}
+        run = w.TaskRun(MgrStub(), gitea_agent(gitBaseURL="http://gitea.local:3000"), "sys", t, "p", WS_DIR)
+        try:
+            with open(os.path.join(run.engine_home(), ".git-credentials")) as f:
+                self.assertIn("http://bot:t@gitea.local:3000", f.read())
         finally:
             w.cleanup_engine_home(run)
 

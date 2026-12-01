@@ -271,7 +271,6 @@ export const api = {
 		req<TaskPage>(`/api/agents/${id}/tasks?offset=${offset}&limit=${limit}`),
 	createTask: (id: string, input: string, title?: string) =>
 		req<Task>(`/api/agents/${id}/tasks`, json('POST')({ input, title })),
-	events: (id: string, since = 0) => req<AgentEvent[]>(`/api/agents/${id}/events?since=${since}`),
 	// Events of the agent's newest `tasks` tasks, plus the loose ones since.
 	taskEvents: (id: string, tasks: number) => req<AgentEvent[]>(`/api/agents/${id}/events?tasks=${tasks}`),
 	accountKinds: () => req<AccountKindInfo[]>('/api/account-kinds'),

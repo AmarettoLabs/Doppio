@@ -3143,20 +3143,24 @@ SKILL_DIRS = {
 }
 
 
+def matches_skill_repo(repo, pattern):
+    parts = pattern.split("/")
+    return (
+        len(repo) == len(parts)
+        and not any(char in pattern for char in "[]\\")
+        and all(fnmatch.fnmatchcase(part, glob) for part, glob in zip(repo, parts))
+    )
+
+
 def matching_skills(skills, task):
     trigger = task_trigger(task) or "portal"
     source = task.get("source")
-    repo = parse_source(source)[1].rsplit("/", 1) if source else []
+    repo = parse_source(source)[1].split("/") if source else []
     for skill in skills:
         triggers, repos = skill.get("triggers"), skill.get("repos")
         if triggers and trigger not in triggers:
             continue
-        if repos and not (len(repo) == 2 and any(
-            not any(char in pattern for char in "[]\\")
-            and all(fnmatch.fnmatchcase(part, glob) for part, glob in
-                zip(repo, pattern.split("/"), strict=True))
-            for pattern in repos
-        )):
+        if repos and not any(matches_skill_repo(repo, pattern) for pattern in repos):
             continue
         yield skill
 

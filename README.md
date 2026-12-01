@@ -144,8 +144,10 @@ to 100 UTF-8 text files totaling 1 MiB. Edit the files in the library and
 assign the skill from an agent's page.
 
 Each assignment can apply to all triggers or a checked subset, including
-portal tasks. Repository globs such as `org/*` restrict a skill to matching
-git tasks. Leave repository globs blank to allow any repository and portal
+portal tasks. Repository globs such as `org/*` and `group/subgroup/project`
+restrict a skill to matching git tasks. Use `*` and `?` within a path
+component. The glob and repository must have the same number of components.
+Leave repository globs blank to allow any repository and portal
 tasks. Library and assignment changes apply from the next task without
 restarting the container. Deleting a skill removes all its assignments.
 

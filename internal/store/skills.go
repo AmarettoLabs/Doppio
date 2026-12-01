@@ -132,9 +132,9 @@ func (s *Store) SetAgentSkills(id string, assignments []model.SkillAssignment) e
 			}
 		}
 		for _, repo := range a.Repos {
-			owner, name, ok := strings.Cut(repo, "/")
-			if !ok || owner == "" || name == "" || strings.Contains(name, "/") || strings.ContainsAny(repo, `[]\`) {
-				return fmt.Errorf("%w: expected an owner/name glob using only * and ? as wildcards, got %q", ErrSkillAssignment, repo)
+			parts := strings.Split(repo, "/")
+			if len(parts) < 2 || slices.Contains(parts, "") || strings.ContainsAny(repo, `[]\`) {
+				return fmt.Errorf("%w: expected a repository glob with at least two nonempty path components and only * and ? as wildcards, got %q", ErrSkillAssignment, repo)
 			}
 		}
 	}

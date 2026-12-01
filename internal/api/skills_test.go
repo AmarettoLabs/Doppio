@@ -157,17 +157,17 @@ func TestSkillAssignmentAndDelivery(t *testing.T) {
 	review := create(reviewSkill, 201)
 	create(reviewSkill, 400)
 	release := create(strings.Replace(reviewSkill, "code-review", "release", 1), 201)
-	set := func(agent, skill string) {
+	set := func(agent, skill, repo string) {
 		t.Helper()
 		body := mustJSON(map[string]any{"skills": []model.SkillAssignment{{
-			SkillID: skill, Triggers: []model.Trigger{"review_requests"}, Repos: []string{"org/*"},
+			SkillID: skill, Triggers: []model.Trigger{"review_requests"}, Repos: []string{repo},
 		}}})
 		if rec := do(h, "PATCH", "/api/agents/"+agent+"/skills", "", body); rec.Code != 204 {
 			t.Fatalf("set: %d %s", rec.Code, rec.Body)
 		}
 	}
-	set("first", review.ID)
-	set("second", release.ID)
+	set("first", review.ID, "group/subgroup/project")
+	set("second", release.ID, "org/*")
 	updatedBody := mustJSON(map[string]any{"files": map[string]string{"SKILL.md": reviewSkill + "Check tests.\n"}})
 	rec := do(h, "PATCH", "/api/skills/"+review.ID, "", updatedBody)
 	if rec.Code != 200 {
@@ -187,6 +187,10 @@ func TestSkillAssignmentAndDelivery(t *testing.T) {
 		`{"skills":[{"skillId":"` + review.ID + `","repos":["org/[!a]"]}]}`,
 		`{"skills":[{"skillId":"` + review.ID + `","repos":["org/a]"]}]}`,
 		`{"skills":[{"skillId":"` + review.ID + `","repos":["org/a\\\\b"]}]}`,
+		`{"skills":[{"skillId":"` + review.ID + `","repos":["project"]}]}`,
+		`{"skills":[{"skillId":"` + review.ID + `","repos":["group//project"]}]}`,
+		`{"skills":[{"skillId":"` + review.ID + `","repos":["/group/project"]}]}`,
+		`{"skills":[{"skillId":"` + review.ID + `","repos":["group/project/"]}]}`,
 	} {
 		if rec := do(h, "PATCH", "/api/agents/first/skills", "", payload); rec.Code != 400 {
 			t.Fatalf("invalid assignment: %d %s", rec.Code, rec.Body)
@@ -215,7 +219,7 @@ func TestSkillAssignmentAndDelivery(t *testing.T) {
 	skills("first", "second", 401)
 	got := skills("first", "first", 200)
 	if len(got) != 1 || got[0].SkillID != review.ID || got[0].Hash != edited.Hash ||
-		got[0].Files["SKILL.md"] != edited.Files["SKILL.md"] || len(got[0].Repos) != 1 || got[0].Repos[0] != "org/*" {
+		got[0].Files["SKILL.md"] != edited.Files["SKILL.md"] || len(got[0].Repos) != 1 || got[0].Repos[0] != "group/subgroup/project" {
 		t.Fatalf("unexpected delivery: %+v", got)
 	}
 	stale := st.GetAgent("first")

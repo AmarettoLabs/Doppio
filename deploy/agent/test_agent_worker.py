@@ -2481,6 +2481,20 @@ class SkillDeliveryTest(unittest.TestCase):
         self.assertEqual(list(w.matching_skills([portal], review)), [])
         self.assertEqual(list(w.matching_skills([dict(portal, repos=["org/*"])], self.task)), [])
 
+    def test_matching_nested_gitlab_repo(self):
+        task = {"kind": "review", "source": "gitlab:group/subgroup/project#merge_requests:3"}
+        for pattern, matches in (
+            ("group/subgroup/project", True),
+            ("group/sub*/projec?", True),
+            ("group/*", False),
+            ("group/*/*/*", False),
+            ("group/other/project", False),
+            ("group/subgroup/projec[t]", False),
+        ):
+            with self.subTest(pattern=pattern):
+                skill = dict(self.skill, repos=[pattern])
+                self.assertEqual(list(w.matching_skills([skill], task)), [skill] if matches else [])
+
     def test_engine_locations_and_cleanup(self):
         for engine, location in (
             ("codex", ".agents/skills"), ("qwen-code", ".qwen/skills"),

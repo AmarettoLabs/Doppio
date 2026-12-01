@@ -7,7 +7,8 @@
 	let agent = $state<AgentView | null>(null);
 	const PAGE = 5;
 	let tasks = $state<Task[]>([]);
-	let taskTotal = $state(0);
+	let taskTotal = $state(0); // saved (running or finished) tasks
+	let taskQueued = $state(0); // queued tasks: always listed, not counted
 	let taskShown = $state(PAGE); // newest N; "Load older" adds a page
 	let loadingOlder = $state(false);
 	let events = $state<AgentEvent[]>([]);
@@ -27,6 +28,7 @@
 			const p = await api.tasks(id, 0, taskShown);
 			tasks = p.tasks;
 			taskTotal = p.total;
+			taskQueued = p.queued;
 			error = '';
 		} catch (e) {
 			error = String(e instanceof Error ? e.message : e);
@@ -262,7 +264,7 @@
 	</div>
 
 	<h2>Tasks</h2>
-	{#if taskTotal === 0}
+	{#if taskTotal === 0 && taskQueued === 0}
 		<p class="muted">No tasks yet.</p>
 	{:else}
 		<div class="table-wrap">
@@ -283,8 +285,8 @@
 		</div>
 		{#if taskTotal > PAGE}
 			<div class="row pager">
-				<span class="muted">{tasks.length} of {taskTotal}</span>
-				{#if tasks.length < taskTotal}
+				<span class="muted">{tasks.length - taskQueued} of {taskTotal}{taskQueued ? ` (+${taskQueued} queued)` : ''}</span>
+				{#if tasks.length - taskQueued < taskTotal}
 					<button class="ghost" onclick={loadOlder} disabled={loadingOlder || taskShown >= 500}>
 						{#if loadingOlder}<span class="spinner"></span>Loading…{:else}Load older{/if}
 					</button>

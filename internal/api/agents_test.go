@@ -240,7 +240,12 @@ func TestListTasksPages(t *testing.T) {
 	srv, st := newTestServer(t, "")
 	addAgent(t, st, "a1")
 	for i := 0; i < 25; i++ {
-		if _, err := st.CreateTask("a1", "manual", fmt.Sprintf("t%d", i), "in", ""); err != nil {
+		task, err := st.CreateTask("a1", "manual", fmt.Sprintf("t%d", i), "in", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.ClaimNextTask("a1")
+		if err := st.FinishTask(task.ID, "done", "", ""); err != nil {
 			t.Fatal(err)
 		}
 		time.Sleep(time.Millisecond) // distinct CreatedAt, so newest-first is stable
@@ -271,6 +276,22 @@ func TestListTasksPages(t *testing.T) {
 	p, _ = get("?offset=40")
 	if p.Total != 25 || p.Tasks == nil || len(p.Tasks) != 0 {
 		t.Fatalf("past the end: %+v", p)
+	}
+	// Queued tasks are always listed first and don't count.
+	for _, title := range []string{"q1", "q2"} {
+		if _, err := st.CreateTask("a1", "manual", title, "in", ""); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	p, _ = get("")
+	if p.Total != 25 || p.Queued != 2 || len(p.Tasks) != 2+defaultTaskPage ||
+		p.Tasks[0].Title != "q2" || p.Tasks[1].Title != "q1" || p.Tasks[2].Title != "t24" {
+		t.Fatalf("with queued: total %d, queued %d, %d tasks", p.Total, p.Queued, len(p.Tasks))
+	}
+	p, _ = get("?offset=40")
+	if len(p.Tasks) != 2 || p.Tasks[0].Title != "q2" {
+		t.Fatalf("queued past the end: %d tasks", len(p.Tasks))
 	}
 	for _, q := range []string{"?limit=0", "?limit=501", "?limit=x", "?offset=-1"} {
 		if _, code := get(q); code != http.StatusBadRequest {

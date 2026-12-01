@@ -872,9 +872,13 @@ const (
 )
 
 // taskPage is one page of an agent's tasks, newest first; Total counts them all.
+// taskPage is one page of an agent's saved (running or finished) tasks,
+// after all its queued (pending) ones: queued tasks are always listed and
+// don't count towards the page or the total, matching the event stream.
 type taskPage struct {
 	Tasks  []*model.Task `json:"tasks"`
-	Total  int           `json:"total"`
+	Total  int           `json:"total"`  // saved tasks
+	Queued int           `json:"queued"` // queued tasks, all in Tasks
 	Limit  int           `json:"limit"`
 	Offset int           `json:"offset"`
 }
@@ -897,10 +901,17 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 		}
 		offset = n
 	}
-	all := s.store.TasksFor(r.PathValue("id"))
-	page := taskPage{Tasks: []*model.Task{}, Total: len(all), Limit: limit, Offset: offset}
-	if offset < len(all) {
-		page.Tasks = all[offset:min(offset+limit, len(all))]
+	var queued, saved []*model.Task
+	for _, t := range s.store.TasksFor(r.PathValue("id")) {
+		if t.Status == "pending" {
+			queued = append(queued, t)
+		} else {
+			saved = append(saved, t)
+		}
+	}
+	page := taskPage{Tasks: append([]*model.Task{}, queued...), Total: len(saved), Queued: len(queued), Limit: limit, Offset: offset}
+	if offset < len(saved) {
+		page.Tasks = append(page.Tasks, saved[offset:min(offset+limit, len(saved))]...)
 	}
 	writeJSON(w, http.StatusOK, page)
 }

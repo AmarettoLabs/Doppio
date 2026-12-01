@@ -143,6 +143,8 @@ type Agent struct {
 	GitRepos    []string    `json:"gitRepos,omitempty"`   // e.g. "AmarettoLabs/Palazzo"
 	OwnerLogin  string      `json:"ownerLogin,omitempty"` // the only account whose requests the agent acts on
 	PeerLogins  []string    `json:"peerLogins,omitempty"`
+	// Skills are scoped assignments fetched by the worker for each task.
+	Skills []SkillAssignment `json:"skills,omitempty"`
 	// Triggers are the kinds of git activity the agent responds to. Empty
 	// (agents created before triggers existed) means all of them.
 	Triggers    []Trigger `json:"triggers,omitempty"`

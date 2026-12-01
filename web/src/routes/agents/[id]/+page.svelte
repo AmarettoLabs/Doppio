@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { page } from '$app/state';
 	import { api, TRIGGERS, type AgentEvent, type AgentView, type Task } from '#lib/api';
+	import AgentSkills from '#lib/AgentSkills.svelte';
 	import PollTimer from '#lib/PollTimer.svelte';
 
 	let agent = $state<AgentView | null>(null);
@@ -178,6 +179,10 @@
 			<dt>Task</dt><dd class="muted">{agent.task.slice(0, 300)}{agent.task.length > 300 ? '…' : ''}</dd>
 		</dl>
 	</div>
+
+	{#key agent.id}
+		<AgentSkills {agent} onSaved={load} />
+	{/key}
 
 	<h2>Run a task</h2>
 	<div class="panel">

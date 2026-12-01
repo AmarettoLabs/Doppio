@@ -135,6 +135,31 @@ Deleting an account is refused while an agent still uses it, with the list of
 those agents. Existing per-agent API tokens keep working; moving them to an
 account is optional.
 
+## Skills
+
+Use the **Skills** page to paste a `SKILL.md` or upload a `.zip` or
+`.tar.gz` containing one skill. The YAML frontmatter must include a unique
+lowercase slug for `name` and a short `description`. A skill can contain up
+to 100 UTF-8 text files totaling 1 MiB. Edit the files in the library and
+assign the skill from an agent's page.
+
+Each assignment can apply to all triggers or a checked subset, including
+portal tasks. Repository globs such as `org/*` restrict a skill to matching
+git tasks. Leave repository globs blank to allow any repository and portal
+tasks. Library and assignment changes apply from the next task without
+restarting the container. Deleting a skill removes all its assignments.
+
+| Engine | Where it receives assigned skills |
+| --- | --- |
+| Codex CLI | `~/.agents/skills/` in the task HOME |
+| Mistral Vibe | A directory in the task HOME added through `VIBE_SKILL_PATHS` |
+| Qwen Code | `~/.qwen/skills/` in the task HOME |
+| Doppio loop | The prompt lists skill descriptions and paths for the `read_file` tool |
+
+The CLI engines still discover skills shipped by the repository. The worker
+removes portal skills with the task HOME and records their names and short
+version hashes in the task's events.
+
 ## Engines
 
 An agent's **engine** runs its tasks. Four are available: the **Doppio loop**
@@ -314,7 +339,7 @@ and `MANAGER_URL` set to an address the containers can reach, e.g.
 ## Layout
 
 ```
-cmd/server/     Go API (stdlib) — also serves the built SPA
+cmd/server/     Go API — also serves the built SPA
 internal/       api (routes/SSE/auth), store (JSON), runtime (docker), model
 web/            SvelteKit SPA
 deploy/         Dockerfiles, docker-compose.yml, up.sh / down.sh

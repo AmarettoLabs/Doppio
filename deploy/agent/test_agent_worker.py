@@ -540,6 +540,9 @@ class ToolModeTest(unittest.TestCase):
 
 
 class RunTaskMgr(MgrStub):
+    def skills(self):
+        return []
+
     def __init__(self):
         super().__init__()
         self.finished = []
@@ -2444,3 +2447,83 @@ class CodexEngineTest(unittest.TestCase):
         t = {"id": "t7", "kind": "chat", "title": "hi", "input": "hello", "source": ""}
         self.assertEqual(w.run_task(mgr, a, "sys", t), "done")
         self.assertEqual(mgr.finished[-1][:2], ("t7", "done"))
+
+
+class SkillDeliveryTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.engine_root = os.path.join(self.tmp, "homes")
+        self.vibe_state = os.path.join(self.tmp, "persistent-vibe")
+        os.mkdir(self.vibe_state)
+        self.enterContext(unittest.mock.patch.object(w, "ENGINE_HOME_ROOT", self.engine_root))
+        self.enterContext(unittest.mock.patch.object(w, "VIBE_STATE", self.vibe_state))
+        self.mgr = RunTaskMgr()
+        self.skill = {
+            "name": "code-review", "description": "Review a pull request.", "hash": "abcd1234more",
+            "files": {"SKILL.md": "Private instructions", "references/checklist.md": "Checklist"},
+        }
+        self.mgr.skills = unittest.mock.Mock(return_value=[self.skill])
+        self.task = {"id": "skill-task", "kind": "chat", "title": "skills", "input": "hello"}
+
+    def test_matching_trigger_and_repo(self):
+        skill = dict(self.skill, triggers=["review_requests"], repos=["org/widget-*"])
+        review = {"kind": "review", "source": "github:org/widget-web#pull_requests:3@sha"}
+        self.assertEqual(list(w.matching_skills([skill], review)), [skill])
+        for task in (
+            dict(review, kind="mention"),
+            dict(review, source="github:other/widget-web#pull_requests:3"),
+            dict(review, source="github:org/service#pull_requests:3"),
+            self.task,
+        ):
+            self.assertEqual(list(w.matching_skills([skill], task)), [])
+        portal = dict(self.skill, triggers=["portal"])
+        self.assertEqual(list(w.matching_skills([portal], self.task)), [portal])
+        self.assertEqual(list(w.matching_skills([portal], review)), [])
+        self.assertEqual(list(w.matching_skills([dict(portal, repos=["org/*"])], self.task)), [])
+
+    def test_engine_locations_and_cleanup(self):
+        for engine, location in (
+            ("codex", ".agents/skills"), ("qwen-code", ".qwen/skills"),
+            ("vibe", "skills"), ("doppio", "skills"),
+        ):
+            with self.subTest(engine=engine):
+                run = w.TaskRun(self.mgr, {"engine": engine}, "", self.task, "Prompt", self.tmp)
+                try:
+                    w.prepare_skills(run, engine)
+                    home = run.engine_home()
+                    root = os.path.join(home, location)
+                    self.assertEqual(run.skill_dir, root)
+                    for filename, expected in self.skill["files"].items():
+                        path = os.path.join(root, self.skill["name"], filename)
+                        with open(path) as f:
+                            self.assertEqual(f.read(), expected)
+                        self.assertEqual(os.stat(path).st_mode & 0o777, 0o444)
+                    if engine == "vibe":
+                        self.assertEqual(json.loads(w.vibe_env(run)["VIBE_SKILL_PATHS"]), [root])
+                        self.assertEqual(os.listdir(self.vibe_state), [])
+                    if engine == "doppio":
+                        path = os.path.join(root, self.skill["name"], "SKILL.md")
+                        self.assertIn(f"code-review: Review a pull request. ({path})", run.prompt)
+                        self.assertNotIn("Private instructions", run.prompt)
+                        self.assertEqual(w.execute_tool(run, "read_file", {"path": path}), "Private instructions")
+                finally:
+                    w.cleanup_engine_home(run)
+                self.assertFalse(os.path.exists(home))
+                self.assertIn(("log", "Skills: code-review (abcd1234)"), self.mgr.events)
+
+    def test_fetch_failure_still_runs_task_and_next_task_fetches_again(self):
+        self.mgr.skills.side_effect = [OSError("unavailable"), [self.skill]]
+        prompts = []
+
+        def engine(run):
+            prompts.append(run.prompt)
+            return w.EngineResult("done", "answer")
+
+        with unittest.mock.patch.dict(w.ENGINES, {"doppio": engine}):
+            self.assertEqual(w.run_task(self.mgr, {}, "", self.task), "done")
+            self.assertEqual(w.run_task(self.mgr, {}, "", self.task), "done")
+        self.assertNotIn("Available skills", prompts[0])
+        self.assertIn("Available skills", prompts[1])
+        self.assertIn(("log", "Warning: could not fetch skills; running without skills"), self.mgr.events)
+        self.assertEqual(self.mgr.skills.call_count, 2)
+        self.assertEqual(os.listdir(self.engine_root), [])

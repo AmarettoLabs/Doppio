@@ -1,4 +1,24 @@
+export interface SkillAssignment {
+	skillId: string;
+	triggers?: string[];
+	repos?: string[];
+}
+
+export interface SkillSummary {
+	id: string;
+	name: string;
+	description: string;
+	hash: string;
+	createdAt: string;
+	updatedAt: string;
+}
+
+export interface Skill extends SkillSummary {
+	files: Record<string, string>;
+}
+
 export interface AgentView {
+	skills?: SkillAssignment[];
 	id: string;
 	name: string;
 	persona: string;
@@ -206,6 +226,7 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 		}
 		throw new Error(msg);
 	}
+	if (r.status === 204) return undefined as T;
 	return r.json() as Promise<T>;
 }
 
@@ -224,6 +245,20 @@ export interface TaskPage {
 }
 
 export const api = {
+	skills: () => req<SkillSummary[]>('/api/skills'),
+	skill: (id: string) => req<Skill>(`/api/skills/${id}`),
+	createSkill: (files: Record<string, string>) => req<Skill>('/api/skills', json('POST')({ files })),
+	uploadSkill: (archive: File) => {
+		const body = new FormData();
+		body.set('archive', archive);
+		return req<Skill>('/api/skills', { method: 'POST', body });
+	},
+	updateSkill: (id: string, files: Record<string, string>) =>
+		req<Skill>(`/api/skills/${id}`, json('PATCH')({ files })),
+	deleteSkill: (id: string) => req<void>(`/api/skills/${id}`, { method: 'DELETE' }),
+	setAgentSkills: (id: string, skills: SkillAssignment[]) =>
+		req<void>(`/api/agents/${id}/skills`, json('PATCH')({ skills })),
+
 	providers: () => req<{ llm: ProviderInfo[]; git: GitProviderInfo[]; engines: EngineInfo[] }>('/api/providers'),
 	agents: () => req<AgentView[]>('/api/agents'),
 	agent: (id: string) => req<AgentView>(`/api/agents/${id}`),

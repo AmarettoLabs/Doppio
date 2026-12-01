@@ -19,6 +19,7 @@ model steers (the shell tool, the CLI engines) runs as an unprivileged user
 that cannot read /agent/state — see the "engine user" section.
 """
 import datetime
+import fnmatch
 import json
 import os
 import re
@@ -26,6 +27,7 @@ import shutil
 import ssl
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -185,6 +187,9 @@ class Manager:
             )
         except Exception as e:  # never die because the manager is unreachable
             log("emit failed:", e)
+
+    def skills(self):
+        return self.req("GET", f"/api/internal/agents/{self.agent_id}/skills")
 
     def next_task(self):
         return self.req("GET", f"/api/internal/agents/{self.agent_id}/next-task")
@@ -1825,7 +1830,11 @@ def read_file_part(path, start=None, end=None):
     """Lines start..end (1-based, inclusive) of the file, cut to
     READ_FILE_CHARS, with a note saying what was left out and how to get it."""
     with open(path, errors="replace") as f:
-        lines = f.read().splitlines(keepends=True)
+        return read_text_part(f.read(), start, end)
+
+
+def read_text_part(content, start=None, end=None):
+    lines = content.splitlines(keepends=True)
     total = len(lines)
     try:
         first = max(1, int(start or 1))
@@ -1868,7 +1877,11 @@ def execute_tool(run, name, args):
         except subprocess.TimeoutExpired:
             return f"timeout after {SHELL_TIMEOUT}s"
     if name == "read_file":
-        return read_file_part(ws_path(args.get("path", "")), args.get("start_line"), args.get("end_line"))
+        path = args.get("path", "")
+        start, end = args.get("start_line"), args.get("end_line")
+        if path in run.skill_files:
+            return read_text_part(run.skill_files[path], start, end)
+        return read_file_part(ws_path(path), start, end)
     if name == "write_file":
         p = ws_path(args.get("path", ""))
         d = os.path.dirname(p)
@@ -2003,9 +2016,9 @@ def build_engine_home(run):
     agent = run.agent
     login = normalize_login(agent.get("gitLogin")) or "agent"
     email = (agent.get("emails") or [f"{login}@users.noreply.github.com"])[0]
-    home = os.path.join(ENGINE_HOME_ROOT,
-                        re.sub(r"[^A-Za-z0-9._-]", "-", str(run.task.get("id") or "run")))
-    os.makedirs(home, exist_ok=True)
+    os.makedirs(ENGINE_HOME_ROOT, exist_ok=True)
+    home = tempfile.mkdtemp(prefix="task-", dir=ENGINE_HOME_ROOT)
+    run._home = home
     cred = ""
     if can_push(run.task) and agent.get("gitToken"):
         tok = agent["gitToken"]
@@ -2107,6 +2120,8 @@ class TaskRun:
         # the Doppio loop refuses its write tools (see execute_tool).
         self.readonly = task.get("kind") in ("review", "mention")
         self._home = None  # the per-task engine HOME, built on demand
+        self.skill_files = {}
+        self.skill_dir = None
 
     def engine_home(self):
         """The per-task HOME for the engine (identity, credentials only when
@@ -2364,6 +2379,8 @@ def vibe_env(run):
     for gh/glab on tasks that may push. Vibe keeps its own home (~/.vibe),
     outside the repository."""
     env = engine_env(run)
+    if run.skill_dir:
+        env["VIBE_SKILL_PATHS"] = json.dumps([run.skill_dir])
     key = run.agent.get("accountToken") or run.agent.get("apiToken") or ""
     if key:
         # The engine gets the key through env["MISTRAL_API_KEY"] (Vibe reads
@@ -3117,6 +3134,68 @@ def task_workdir(t, agent=None):
     return WS
 
 
+SKILL_DIRS = {
+    "codex": ".agents/skills",
+    "qwen-code": ".qwen/skills",
+    "vibe": "skills",
+    "doppio": "skills",
+}
+
+
+def matching_skills(skills, task):
+    trigger = task_trigger(task) or "portal"
+    source = task.get("source")
+    repo = parse_source(source)[1].rsplit("/", 1) if source else []
+    for skill in skills:
+        triggers, repos = skill.get("triggers"), skill.get("repos")
+        if triggers and trigger not in triggers:
+            continue
+        if repos and not (len(repo) == 2 and any(
+            all(fnmatch.fnmatchcase(part, glob.replace("[^", "[!")) for part, glob in
+                zip(repo, pattern.split("/"), strict=True))
+            for pattern in repos
+        )):
+            continue
+        yield skill
+
+
+def prepare_skills(run, engine):
+    try:
+        skills = list(matching_skills(run.mgr.skills(), run.task))
+    except Exception:
+        run.emit("log", "Warning: could not fetch skills; running without skills")
+        return
+    if not skills:
+        run.emit("log", "Skills: none")
+        return
+
+    root = os.path.join(run.engine_home(), SKILL_DIRS[engine])
+    files, descriptions = {}, []
+    for skill in skills:
+        name = skill["name"]
+        if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name):
+            raise ValueError("invalid skill name")
+        for relative, content in skill["files"].items():
+            if any(part in ("", ".", "..") for part in relative.split("/")):
+                raise ValueError("invalid skill file path")
+            path = os.path.join(root, name, relative)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "x", encoding="utf-8") as f:
+                f.write(content)
+            chown_to_engine(path, recursive=False)
+            os.chmod(path, 0o444)
+            files[path] = content
+        entry = os.path.join(root, name, "SKILL.md")
+        descriptions.append(f"- {name}: {skill['description']} ({entry})")
+    chown_to_engine(root)
+    run.skill_dir = root
+    if engine == "doppio":
+        run.skill_files = files
+        run.prompt += "\n\nAvailable skills (use read_file for the full instructions):\n"
+        run.prompt += "\n".join(descriptions)
+    run.emit("log", "Skills: " + ", ".join(f"{s['name']} ({s['hash'][:8]})" for s in skills))
+
+
 def run_task(mgr, agent, system, t):
     """Run one task with the agent's engine, then post its answer on the
     git item it came from. Returns the outcome: "done", "failed", "error",
@@ -3163,6 +3242,7 @@ def run_task(mgr, agent, system, t):
         mgr.finish(tid, "failed", error=msg)
         return "failed"
     try:
+        prepare_skills(run, engine_name)
         res = engine(run)
     except TaskTimeout as e:
         res = EngineResult("error", error=str(e))

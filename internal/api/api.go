@@ -96,6 +96,13 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/agents/{id}/events", s.handleEvents)
 	mux.HandleFunc("GET /api/agents/{id}/stream", s.handleStream)
 	mux.HandleFunc("GET /api/tasks/{id}", s.handleGetTask)
+	mux.HandleFunc("GET /api/skills", s.handleListSkills)
+	mux.HandleFunc("POST /api/skills", s.handleSaveSkill)
+	mux.HandleFunc("GET /api/skills/{id}", s.handleGetSkill)
+	mux.HandleFunc("PATCH /api/skills/{id}", s.handleSaveSkill)
+	mux.HandleFunc("DELETE /api/skills/{id}", s.handleDeleteSkill)
+	mux.HandleFunc("PATCH /api/agents/{id}/skills", s.handleSetAgentSkills)
+	mux.HandleFunc("GET /api/internal/agents/{id}/skills", s.handleInternalSkills)
 	mux.HandleFunc("GET /api/account-kinds", s.handleAccountKinds)
 	mux.HandleFunc("GET /api/accounts", s.handleListAccounts)
 	mux.HandleFunc("POST /api/accounts", s.handleCreateAccount)
@@ -163,6 +170,8 @@ type AgentView struct {
 	MaxTurns    int      `json:"maxTurns"`
 	Engine      string   `json:"engine"`
 	TaskMinutes int      `json:"taskMinutes"`
+
+	Skills []model.SkillAssignment `json:"skills,omitempty"`
 	// MaxReplyTokens: 0 = the default for the agent's server, which
 	// DefaultMaxReplyTokens gives.
 	MaxReplyTokens        int `json:"maxReplyTokens"`
@@ -197,6 +206,7 @@ func toView(a *model.Agent) AgentView {
 		GitProvider: string(a.GitProvider), GitBaseURL: a.GitBaseURL,
 		HasGitToken: a.GitToken != "", GitLogin: a.GitLogin, GitRepos: orEmpty(a.GitRepos),
 		OwnerLogin: a.OwnerLogin, PeerLogins: orEmpty(a.PeerLogins), Triggers: triggerStrings(a.EffectiveTriggers()),
+		Skills:      a.Skills,
 		PollSeconds: a.PollSeconds,
 		MaxTurns:    maxTurnsOrDefault(a.MaxTurns),
 		Engine:      string(a.EffectiveEngine()), TaskMinutes: a.EffectiveTaskMinutes(),

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"maps"
 	"os"
-	"path"
 	"slices"
 	"sort"
 	"strings"
@@ -134,8 +133,8 @@ func (s *Store) SetAgentSkills(id string, assignments []model.SkillAssignment) e
 		}
 		for _, repo := range a.Repos {
 			owner, name, ok := strings.Cut(repo, "/")
-			if _, err := path.Match(repo, ""); err != nil || !ok || owner == "" || name == "" || strings.Contains(name, "/") || strings.Contains(repo, "\\") {
-				return fmt.Errorf("%w: expected an owner/name glob, got %q", ErrSkillAssignment, repo)
+			if !ok || owner == "" || name == "" || strings.Contains(name, "/") || strings.ContainsAny(repo, `[]\`) {
+				return fmt.Errorf("%w: expected an owner/name glob using only * and ? as wildcards, got %q", ErrSkillAssignment, repo)
 			}
 		}
 	}

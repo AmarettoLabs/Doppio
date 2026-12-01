@@ -3152,7 +3152,8 @@ def matching_skills(skills, task):
         if triggers and trigger not in triggers:
             continue
         if repos and not (len(repo) == 2 and any(
-            all(fnmatch.fnmatchcase(part, glob.replace("[^", "[!")) for part, glob in
+            not any(char in pattern for char in "[]\\")
+            and all(fnmatch.fnmatchcase(part, glob) for part, glob in
                 zip(repo, pattern.split("/"), strict=True))
             for pattern in repos
         )):

@@ -184,7 +184,9 @@ func TestSkillAssignmentAndDelivery(t *testing.T) {
 	for _, payload := range []string{
 		`{"skills":[{"skillId":"missing"}]}`,
 		`{"skills":[{"skillId":"` + review.ID + `","triggers":["unknown"]}]}`,
-		`{"skills":[{"skillId":"` + review.ID + `","repos":["org/["]}]}`,
+		`{"skills":[{"skillId":"` + review.ID + `","repos":["org/[!a]"]}]}`,
+		`{"skills":[{"skillId":"` + review.ID + `","repos":["org/a]"]}]}`,
+		`{"skills":[{"skillId":"` + review.ID + `","repos":["org/a\\\\b"]}]}`,
 	} {
 		if rec := do(h, "PATCH", "/api/agents/first/skills", "", payload); rec.Code != 400 {
 			t.Fatalf("invalid assignment: %d %s", rec.Code, rec.Body)

@@ -1632,8 +1632,8 @@ CLI_PR_LINE = ("open one with the `gh` CLI (GitHub: `gh pr create --repo {repo} 
 # with the task's GITEA_TOKEN (set next to GH_TOKEN/GITLAB_TOKEN).
 CLI_PR_LINE_GITEA = ("open one with `curl -sS -X POST -H \"Authorization: token $GITEA_TOKEN\" "
                      "-H \"Content-Type: application/json\" "
-                     "-d '{\"title\": ..., \"head\": \"{branch}\", \"base\": \"{base}\", "
-                     "\"body\": \"... Closes #{num}\"}' "
+                     "-d '{{\"title\": ..., \"head\": \"{branch}\", \"base\": \"{base}\", "
+                     "\"body\": \"... Closes #{num}\"}}' "
                      "{git_base_url}/api/v1/repos/{repo}/pulls` — there is no create_pr tool here")
 
 PLAYBOOKS = {

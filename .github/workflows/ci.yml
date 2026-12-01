@@ -60,7 +60,7 @@ jobs:
       - run: >
           docker run --rm --entrypoint sh doppio-agent:ci -c
           'claude --version && codex --version && vibe --version &&
-           qwen --version && gh --version && glab --version &&
+           qwen --version && gh --version && glab --version && gt --version &&
            go version && node --version && npm --version && git --version'
       # The toolchains must be able to test a checkout of this repository.
       - run: >

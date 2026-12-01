@@ -1663,13 +1663,12 @@ CLI_PR_LINE = ("open one with the `gh` CLI (GitHub: `gh pr create --repo {repo} 
                "--base {base} --title ... --body ...`, the body ending with `Closes #{num}`; "
                "GitLab: `glab mr create --source-branch {branch} --target-branch {base} "
                "--title ... --description ...`) — there is no create_pr tool here")
-# Gitea has no gh/glab in the image: open the PR with curl against its API,
-# with the task's GITEA_TOKEN (set next to GH_TOKEN/GITLAB_TOKEN).
-CLI_PR_LINE_GITEA = ("open one with `curl -sS -X POST -H \"Authorization: token $GITEA_TOKEN\" "
-                     "-H \"Content-Type: application/json\" "
-                     "-d '{{\"title\": ..., \"head\": \"{branch}\", \"base\": \"{base}\", "
-                     "\"body\": \"... Closes #{num}\"}}' "
-                     "{git_base_url}/api/v1/repos/{repo}/pulls` — there is no create_pr tool here")
+# Gitea has no gh/glab in the image: the official gt CLI opens the PR, with
+# GITEA_INSTANCE_URL (the base URL) and GITEA_TOKEN from the environment
+# (set next to GH_TOKEN/GITLAB_TOKEN on tasks that may push).
+CLI_PR_LINE_GITEA = ("open one with the `gt` CLI (`gt pr create --no-input --head {branch} "
+                     "--base {base} --title ... --body ...`, the body ending with `Closes #{num}`; "
+                     "it prints the new pull request's URL) — there is no create_pr tool here")
 
 PLAYBOOKS = {
     "review_requests": """\
@@ -1814,7 +1813,7 @@ def prepare_task(agent, t):
             "stash", "push", "-u", "-m", f"doppio: leftovers before task {t['id']}")
     fast_forward_default(repo_dir, base)
     # A CLI engine has no create_pr tool: its playbook opens the PR with
-    # gh/glab, or with curl on Gitea.
+    # gh/glab, or with gt on Gitea.
     cli = (agent.get("engine") or "doppio") != "doppio"
     if cli:
         pr_line = CLI_PR_LINE_GITEA if provider == "gitea" else CLI_PR_LINE
@@ -2605,7 +2604,7 @@ def vibe_env(run):
     """The environment for the vibe process, on top of engine_env (per-task
     HOME, no agent secrets, git token only when the task may push): the
     account's key where Vibe looks for it in turn, and the git credentials
-    for gh/glab (curl on Gitea) on tasks that may push. Vibe keeps its own home (~/.vibe),
+    for gh/glab/gt on tasks that may push. Vibe keeps its own home (~/.vibe),
     outside the repository."""
     env = engine_env(run)
     if run.skill_dir:
@@ -2636,6 +2635,10 @@ def vibe_env(run):
         env["GH_TOKEN"] = run.agent["gitToken"]
         env["GITLAB_TOKEN"] = run.agent["gitToken"]
         env["GITEA_TOKEN"] = run.agent["gitToken"]
+        # gt (Gitea's CLI) takes the instance and the token from the
+        # environment, like gh/glab with GH_TOKEN/GITLAB_TOKEN.
+        env["GITEA_INSTANCE_URL"] = (run.agent.get("gitBaseURL") or "").rstrip("/")
+        env["GITEA_CLI_NO_UPDATE_NOTIFIER"] = "1"
     return env
 
 
@@ -2923,7 +2926,7 @@ def qwen_env(run, base, token):
     """The environment for the qwen process, on top of engine_env (per-task
     HOME, the CA bundle for this Node CLI via NODE_EXTRA_CA_CERTS - Node
     ignores SSL_CERT_FILE -, no agent secrets, the git token only when the
-    task may push): the git hosts' tokens, for the gh/glab (curl on Gitea) the playbooks
+    task may push): the git hosts' tokens, for the gh/glab/gt the playbooks
     open pull/merge requests with on tasks that may push, qwen's endpoint
     URL and key where it reads them with --auth-type openai (env, not argv:
     the key must not sit on the command line), and its usage statistics off
@@ -2933,6 +2936,10 @@ def qwen_env(run, base, token):
         env["GH_TOKEN"] = run.agent["gitToken"]
         env["GITLAB_TOKEN"] = run.agent["gitToken"]
         env["GITEA_TOKEN"] = run.agent["gitToken"]
+        # gt (Gitea's CLI) takes the instance and the token from the
+        # environment, like gh/glab with GH_TOKEN/GITLAB_TOKEN.
+        env["GITEA_INSTANCE_URL"] = (run.agent.get("gitBaseURL") or "").rstrip("/")
+        env["GITEA_CLI_NO_UPDATE_NOTIFIER"] = "1"
     env["OPENAI_BASE_URL"] = base
     if token:
         env["OPENAI_API_KEY"] = token
@@ -3147,7 +3154,7 @@ CODEX_LIMIT_RE = re.compile(r"usage limit|usage_limit_reached|rate limit|quota|\
 def codex_env(run):
     """The environment for the codex process, on top of engine_env (per-task
     HOME, no agent secrets, the git token only when the task may push): the
-    git hosts' tokens for the gh/glab (curl on Gitea) the playbooks open pull/merge requests
+    git hosts' tokens for the gh/glab/gt the playbooks open pull/merge requests
     with (tasks that may push only), and, without a ChatGPT login, the
     agent's own API key in CODEX_API_KEY (env, never argv). Codex reads the
     CA bundle from SSL_CERT_FILE, which engine_env passes on."""
@@ -3156,6 +3163,10 @@ def codex_env(run):
         env["GH_TOKEN"] = run.agent["gitToken"]
         env["GITLAB_TOKEN"] = run.agent["gitToken"]
         env["GITEA_TOKEN"] = run.agent["gitToken"]
+        # gt (Gitea's CLI) takes the instance and the token from the
+        # environment, like gh/glab with GH_TOKEN/GITLAB_TOKEN.
+        env["GITEA_INSTANCE_URL"] = (run.agent.get("gitBaseURL") or "").rstrip("/")
+        env["GITEA_CLI_NO_UPDATE_NOTIFIER"] = "1"
     if not run.agent.get("codexAuth"):
         key = run.agent.get("apiToken") or run.agent.get("accountToken") or ""
         if key:

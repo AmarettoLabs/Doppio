@@ -2934,12 +2934,19 @@ class GiteaMiscTest(GiteaPatched):
             self.assertEqual(w.qwen_env(run, "https://llm", "k").get("GITEA_TOKEN"), "t")
             self.assertEqual(w.codex_env(run).get("GITEA_TOKEN"), "t")
             self.assertIsNone(w.codex_env(run2).get("GITEA_TOKEN"))
+            # gt takes the instance from GITEA_INSTANCE_URL, like gh/glab with GH_TOKEN.
+            self.assertEqual(w.vibe_env(run).get("GITEA_INSTANCE_URL"), GITEA)
+            self.assertEqual(w.qwen_env(run, "https://llm", "k").get("GITEA_INSTANCE_URL"), GITEA)
+            self.assertEqual(w.codex_env(run).get("GITEA_INSTANCE_URL"), GITEA)
+            self.assertEqual(w.vibe_env(run).get("GITEA_CLI_NO_UPDATE_NOTIFIER"), "1")
+            self.assertIsNone(w.codex_env(run2).get("GITEA_INSTANCE_URL"))
+            self.assertIsNone(w.codex_env(run2).get("GITEA_CLI_NO_UPDATE_NOTIFIER"))
         finally:
             w.cleanup_engine_home(run)
             w.cleanup_engine_home(run2)
 
-    def test_cli_playbook_opens_the_pr_with_curl(self):
-        # A CLI engine on Gitea gets the curl line with the base URL filled in.
+    def test_cli_playbook_opens_the_pr_with_gt(self):
+        # A CLI engine on Gitea gets the gt line (there is no curl in the image).
         # prepare_task runs against a real (local, bare) origin, like
         # PrepareTaskTest.
         tmp = tempfile.mkdtemp(prefix="doppio-gitea-origin-")
@@ -2959,6 +2966,6 @@ class GiteaMiscTest(GiteaPatched):
         self.use({r"/repos/o/r/issues/7": {"title": "Add CI"}, r"/repos/o/r/pulls\?state=open.*": gt_pages()})
         text = w.prepare_task(gitea_agent(engine="vibe"),
                               {"id": "t1", "kind": "assigned", "source": "gitea:o/r#issues:7@assigned"})
-        self.assertIn(GITEA + "/api/v1/repos/o/r/pulls", text)
-        self.assertIn("GITEA_TOKEN", text)
+        self.assertIn("gt pr create --no-input --head bot/7-add-ci --base main", text)
         self.assertIn("Closes #7", text)
+        self.assertNotIn("curl", text)

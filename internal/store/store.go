@@ -60,10 +60,9 @@ func (s *Store) SetTaskRetention(keep int) error {
 	}
 	pruned := false
 	for id := range agents {
-		s.pruneTasksLocked(id)
-		if s.pruneEventsLocked(id) {
-			pruned = true
-		}
+		tasks := s.pruneTasksLocked(id)
+		events := s.pruneEventsLocked(id)
+		pruned = pruned || tasks || events
 	}
 	if !pruned {
 		return nil

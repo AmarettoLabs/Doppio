@@ -195,3 +195,31 @@ func TestRecentEvents(t *testing.T) {
 		t.Fatalf("all: %q", got)
 	}
 }
+
+func TestTaskRetentionSavesTasksWithoutEvents(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, title := range []string{"t1", "t2"} {
+		if _, err := s.CreateTask("a1", "manual", title, "in", ""); err != nil {
+			t.Fatal(err)
+		}
+		c := s.ClaimNextTask("a1")
+		if err := s.FinishTask(c.ID, "done", "", ""); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := s.SetTaskRetention(1); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reopened.TasksFor("a1"); len(got) != 1 || got[0].Title != "t2" {
+		t.Fatalf("after reopen: %d tasks", len(got))
+	}
+}

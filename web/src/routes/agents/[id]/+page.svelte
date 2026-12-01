@@ -34,21 +34,30 @@
 	}
 
 	async function loadOlder() {
-		taskShown += PAGE;
+		// Fetch the older tasks' logs first and widen the table only once they
+		// arrive, so a failed fetch leaves Load older there to retry. The
+		// stream replays only the newest tasks' logs.
+		const shown = taskShown + PAGE;
+		const generation = streamGeneration;
 		loadingOlder = true;
-		await load();
-		// The stream replays only the newest tasks' logs; fetch the older ones.
 		try {
-			addEvents(await api.taskEvents(id, taskShown));
+			const older = await api.taskEvents(id, shown);
+			if (generation === streamGeneration) {
+				taskShown = shown;
+				addEvents(older);
+				await load();
+			}
 		} catch (e) {
 			error = String(e instanceof Error ? e.message : e);
+		} finally {
+			loadingOlder = false;
 		}
-		loadingOlder = false;
 	}
 
 	function showFewer() {
 		taskShown = PAGE;
 		load();
+		streamGeneration++; // drop an older-log request still in flight
 		streamKey++; // reconnect: the replay holds only the newest tasks' logs
 	}
 
@@ -66,6 +75,9 @@
 	let queued: AgentEvent[] = [];
 	let frame = 0;
 	let streamKey = $state(0);
+	// Bumped whenever the stream resets (another agent, Show fewer): an older
+	// log request started before then is discarded when it returns.
+	let streamGeneration = 0;
 
 	function addEvents(list: AgentEvent[]) {
 		for (const ev of list) {
@@ -80,15 +92,22 @@
 		frame = 0;
 		const batch = queued;
 		queued = [];
-		const last = events.length ? events[events.length - 1].id : 0;
 		const merged = [...events, ...batch];
-		// Older tasks' logs (Load older) arrive after newer events.
-		if (batch.some((ev) => ev.id < last)) merged.sort((a, b) => a.id - b.id);
+		// Older tasks' logs (Load older) can arrive after newer events, also
+		// within one batch: sort unless the batch already continues in order.
+		let last = events.length ? events[events.length - 1].id : 0;
+		let ordered = true;
+		for (const ev of batch) {
+			if (ev.id < last) ordered = false;
+			last = ev.id;
+		}
+		if (!ordered) merged.sort((a, b) => a.id - b.id);
 		events = merged;
 	}
 
 	$effect(() => {
 		streamKey; // track: Show fewer reconnects
+		streamGeneration++;
 		events = [];
 		seenIds.clear();
 		queued = [];

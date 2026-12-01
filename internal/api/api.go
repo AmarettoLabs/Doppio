@@ -947,7 +947,8 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleEvents returns the agent's events: with ?tasks=N those of its newest
-// N tasks (and the loose ones since), otherwise those after ?since=<id>.
+// N saved tasks plus its queued ones (and the loose ones since), otherwise
+// those after ?since=<id>.
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	q := r.URL.Query()
@@ -957,7 +958,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, fmt.Sprintf("tasks must be between 1 and %d", maxTaskPage))
 			return
 		}
-		writeJSON(w, http.StatusOK, s.store.TaskEvents(id, 0, n))
+		writeJSON(w, http.StatusOK, s.store.TaskEvents(id, n))
 		return
 	}
 	var since int64
@@ -992,7 +993,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	ch := s.broker.subscribe(id)
 	defer s.broker.unsubscribe(id, ch)
 	sent := map[int64]bool{}
-	for _, ev := range s.store.TaskEvents(id, 0, defaultTaskPage) {
+	for _, ev := range s.store.TaskEvents(id, defaultTaskPage) {
 		send(ev)
 		sent[ev.ID] = true
 	}

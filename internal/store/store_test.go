@@ -159,47 +159,94 @@ func TestTaskEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var ids []string
-	for _, title := range []string{"t1", "t2", "t3"} {
+	// Three saved tasks (the last one running), each after a loose event,
+	// then two queued ones.
+	for i, title := range []string{"t1", "t2", "t3"} {
 		s.AppendEvents("a1", "", []model.Event{{Type: "log", Content: "before " + title}})
 		time.Sleep(time.Millisecond)
 		task, err := s.CreateTask("a1", "manual", title, "in", "")
 		if err != nil {
 			t.Fatal(err)
 		}
-		ids = append(ids, task.ID)
+		s.ClaimNextTask("a1")
+		s.AppendEvents("a1", task.ID, []model.Event{{Type: "log", Content: title}})
+		if i < 2 {
+			if err := s.FinishTask(task.ID, "done", "", ""); err != nil {
+				t.Fatal(err)
+			}
+		}
 		time.Sleep(time.Millisecond)
 	}
-	for i, id := range ids {
-		s.AppendEvents("a1", id, []model.Event{{Type: "log", Content: fmt.Sprintf("t%d", i+1)}})
+	for _, title := range []string{"q1", "q2"} {
+		task, err := s.CreateTask("a1", "manual", title, "in", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.AppendEvents("a1", task.ID, []model.Event{{Type: "status", Content: "queued " + title}})
+		time.Sleep(time.Millisecond)
 	}
-	s.AppendEvents("a1", "", []model.Event{{Type: "log", Content: "after"}})
 	s.AppendEvents("a2", "", []model.Event{{Type: "log", Content: "other agent"}})
-	contents := func(offset, n int) string {
+	contents := func(n int) string {
 		var out []string
-		for _, e := range s.TaskEvents("a1", offset, n) {
+		for _, e := range s.TaskEvents("a1", n) {
 			out = append(out, e.Content)
 		}
 		return strings.Join(out, " ")
 	}
-	// The newest two tasks, plus loose events since the older of them.
-	if got := contents(0, 2); got != "before t3 t2 t3 after" {
-		t.Fatalf("first page: %q", got)
+	// Queued tasks don't count: the running task stays in a window of one,
+	// even though two queued tasks are newer.
+	if got := contents(1); got != "t3 queued q1 queued q2" {
+		t.Fatalf("1 saved task: %q", got)
 	}
-	// The next page: the oldest task plus the loose events before t2.
-	if got := contents(2, 2); got != "before t1 before t2 t1" {
-		t.Fatalf("second page: %q", got)
+	// Two saved tasks, the queued ones, and loose events since t2.
+	if got := contents(2); got != "t2 before t3 t3 queued q1 queued q2" {
+		t.Fatalf("2 saved tasks: %q", got)
 	}
-	if got := contents(3, 2); got != "" {
-		t.Fatalf("past the end: %q", got)
+	// Asking for every saved task returns everything.
+	want := "before t1 t1 before t2 t2 before t3 t3 queued q1 queued q2"
+	if got := contents(3); got != want {
+		t.Fatalf("3 saved tasks: %q", got)
 	}
-	// Asking for every task returns everything.
-	want := "before t1 before t2 before t3 t1 t2 t3 after"
-	if got := contents(0, 3); got != want {
-		t.Fatalf("3 tasks: %q", got)
-	}
-	if got := contents(0, 0); got != want {
+	if got := contents(0); got != want {
 		t.Fatalf("all: %q", got)
+	}
+}
+
+func TestTaskEventsAreCappedPerTask(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := s.CreateTask("a1", "manual", "big", "in", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := s.CreateTask("a1", "manual", "small", "in", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.AppendEvents("a1", other.ID, []model.Event{{Type: "log", Content: "keep me"}})
+	batch := make([]model.Event, 0, 500)
+	for i := 0; i < keepTaskEvents+700; i++ {
+		batch = append(batch, model.Event{Type: "log", Content: fmt.Sprint(i)})
+		if len(batch) == cap(batch) {
+			s.AppendEvents("a1", task.ID, batch)
+			batch = batch[:0]
+		}
+	}
+	s.AppendEvents("a1", task.ID, batch)
+	var mine []model.Event
+	kept := false
+	for _, e := range s.EventsSince("a1", 0) {
+		switch e.TaskID {
+		case task.ID:
+			mine = append(mine, e)
+		case other.ID:
+			kept = true
+		}
+	}
+	if len(mine) != keepTaskEvents || mine[0].Content != fmt.Sprint(700) || !kept {
+		t.Fatalf("got %d events from %q, other task kept: %v", len(mine), mine[0].Content, kept)
 	}
 }
 

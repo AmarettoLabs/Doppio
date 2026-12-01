@@ -287,7 +287,11 @@ func TestEventsByTasks(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		st.ClaimNextTask("a1")
 		st.AppendEvents("a1", task.ID, []model.Event{{Type: "log", Content: task.Title}})
+		if err := st.FinishTask(task.ID, "done", "", ""); err != nil {
+			t.Fatal(err)
+		}
 		time.Sleep(time.Millisecond)
 	}
 	h := srv.Handler()

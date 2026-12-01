@@ -44,6 +44,10 @@ const MaxTaskRetention = 50
 // restarts) kept per agent. A task's own events live as long as the task.
 const keepLooseEvents = 500
 
+// keepTaskEvents caps the events kept per task: a runaway task (huge build
+// output) keeps its newest lines instead of growing the store without limit.
+const keepTaskEvents = 2000
+
 // Dir is the directory the store was opened in (secrets live under it).
 func (s *Store) Dir() string { return s.dir }
 
@@ -373,9 +377,34 @@ func (s *Store) AppendEvents(agentID, taskID string, evs []model.Event) []model.
 	}
 	if taskID == "" {
 		s.pruneEventsLocked(agentID)
+	} else {
+		s.pruneTaskEventsLocked(taskID)
 	}
 	_ = s.saveLocked()
 	return out
+}
+
+// pruneTaskEventsLocked drops a task's oldest events beyond keepTaskEvents.
+func (s *Store) pruneTaskEventsLocked(taskID string) {
+	count := 0
+	for _, e := range s.data.Events {
+		if e.TaskID == taskID {
+			count++
+		}
+	}
+	drop := count - keepTaskEvents
+	if drop <= 0 {
+		return
+	}
+	kept := make([]model.Event, 0, len(s.data.Events)-drop)
+	for _, e := range s.data.Events {
+		if e.TaskID == taskID && drop > 0 {
+			drop--
+			continue
+		}
+		kept = append(kept, e)
+	}
+	s.data.Events = kept
 }
 
 // RequeueRunningTasks marks tasks stuck in "running" as pending again (their
@@ -408,46 +437,38 @@ func (s *Store) requeueRunning(agentID string) []*model.Task {
 	return out
 }
 
-// TaskEvents returns the events of one page of the agent's tasks, newest
-// first: tasks offset..offset+n-1 by creation time, plus the events not tied
-// to a task from the page's time span (since its oldest task, before the next
-// newer task). The last page reaches back to the oldest loose event; n <= 0
-// takes every task from offset on.
-func (s *Store) TaskEvents(agentID string, offset, n int) []model.Event {
+// TaskEvents returns the events of the agent's newest n saved tasks
+// (running or finished, by creation time) and of all its queued (pending)
+// ones, which don't count towards n, plus its events not tied to a task since
+// the oldest of those n. With n saved tasks or fewer (or n <= 0) it returns
+// every event of its tasks and every loose one.
+func (s *Store) TaskEvents(agentID string, n int) []model.Event {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var tasks []*model.Task
+	var saved []*model.Task
+	ids := map[string]bool{}
 	for _, t := range s.data.Tasks {
-		if t.AgentID == agentID {
-			tasks = append(tasks, t)
+		if t.AgentID != agentID {
+			continue
+		}
+		if t.Status == "pending" {
+			ids[t.ID] = true
+		} else {
+			saved = append(saved, t)
 		}
 	}
-	sort.Slice(tasks, func(i, j int) bool { return tasks[i].CreatedAt.After(tasks[j].CreatedAt) })
-	offset = min(max(offset, 0), len(tasks))
-	end := len(tasks)
-	if n > 0 {
-		end = min(offset+n, len(tasks))
+	sort.Slice(saved, func(i, j int) bool { return saved[i].CreatedAt.After(saved[j].CreatedAt) })
+	var from time.Time // loose events since then; zero = all
+	if n > 0 && len(saved) > n {
+		from = saved[n-1].CreatedAt
+		saved = saved[:n]
 	}
-	if offset == end && len(tasks) > 0 {
-		return []model.Event{} // past the last task: the last page had the rest
-	}
-	var from, until time.Time // loose events in [from, until); zero = unbounded
-	if end < len(tasks) {
-		from = tasks[end-1].CreatedAt
-	}
-	if offset > 0 {
-		until = tasks[offset-1].CreatedAt
-	}
-	ids := make(map[string]bool, end-offset)
-	for _, t := range tasks[offset:end] {
+	for _, t := range saved {
 		ids[t.ID] = true
 	}
 	out := make([]model.Event, 0)
 	for _, e := range s.data.Events {
-		if e.AgentID != agentID {
-			continue
-		}
-		if ids[e.TaskID] || e.TaskID == "" && !e.TS.Before(from) && (until.IsZero() || e.TS.Before(until)) {
+		if e.AgentID == agentID && (ids[e.TaskID] || e.TaskID == "" && !e.TS.Before(from)) {
 			out = append(out, e)
 		}
 	}

@@ -945,21 +945,30 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, t)
 }
 
-// handleEvents returns the agent's events: with ?tasks=N those of its newest
-// N tasks (and the loose ones since), otherwise those after ?since=<id>.
+// handleEvents returns the agent's events: with ?tasks=N[&offset=M] those of
+// one page of its tasks, newest first (and the loose ones from that span),
+// otherwise those after ?since=<id>.
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if v := r.URL.Query().Get("tasks"); v != "" {
+	q := r.URL.Query()
+	if v := q.Get("tasks"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 1 || n > maxTaskPage {
 			writeErr(w, http.StatusBadRequest, fmt.Sprintf("tasks must be between 1 and %d", maxTaskPage))
 			return
 		}
-		writeJSON(w, http.StatusOK, s.store.RecentEvents(id, n))
+		offset := 0
+		if v := q.Get("offset"); v != "" {
+			if offset, err = strconv.Atoi(v); err != nil || offset < 0 {
+				writeErr(w, http.StatusBadRequest, "offset must be a number >= 0")
+				return
+			}
+		}
+		writeJSON(w, http.StatusOK, s.store.TaskEvents(id, offset, n))
 		return
 	}
 	var since int64
-	fmt.Sscanf(r.URL.Query().Get("since"), "%d", &since)
+	fmt.Sscanf(q.Get("since"), "%d", &since)
 	writeJSON(w, http.StatusOK, s.store.EventsSince(id, since))
 }
 
@@ -983,19 +992,25 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "data: %s\n\n", b)
 		flusher.Flush()
 	}
-	// Replay only the newest tasks' events; the page loads older ones on
-	// request (GET /events?tasks=N).
-	for _, ev := range s.store.RecentEvents(id, defaultTaskPage) {
-		send(ev)
-	}
+	// Subscribe before taking the snapshot, so an event appended in between
+	// is in one or the other; live events the snapshot already had are
+	// skipped by ID. The replay holds only the newest tasks' events; the page
+	// loads older ones on request (GET /events?tasks=N&offset=M).
 	ch := s.broker.subscribe(id)
 	defer s.broker.unsubscribe(id, ch)
+	var last int64
+	for _, ev := range s.store.TaskEvents(id, 0, defaultTaskPage) {
+		send(ev)
+		last = max(last, ev.ID)
+	}
 	for {
 		select {
 		case <-r.Context().Done():
 			return
 		case ev := <-ch:
-			send(ev)
+			if ev.ID > last {
+				send(ev)
+			}
 		}
 	}
 }

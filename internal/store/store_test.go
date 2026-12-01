@@ -154,7 +154,7 @@ func TestTaskEventsFollowTaskRetention(t *testing.T) {
 	}
 }
 
-func TestRecentEvents(t *testing.T) {
+func TestTaskEvents(t *testing.T) {
 	s, err := Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -175,24 +175,72 @@ func TestRecentEvents(t *testing.T) {
 	}
 	s.AppendEvents("a1", "", []model.Event{{Type: "log", Content: "after"}})
 	s.AppendEvents("a2", "", []model.Event{{Type: "log", Content: "other agent"}})
-	contents := func(n int) string {
+	contents := func(offset, n int) string {
 		var out []string
-		for _, e := range s.RecentEvents("a1", n) {
+		for _, e := range s.TaskEvents("a1", offset, n) {
 			out = append(out, e.Content)
 		}
 		return strings.Join(out, " ")
 	}
 	// The newest two tasks, plus loose events since the older of them.
-	if got := contents(2); got != "before t3 t2 t3 after" {
-		t.Fatalf("2 tasks: %q", got)
+	if got := contents(0, 2); got != "before t3 t2 t3 after" {
+		t.Fatalf("first page: %q", got)
 	}
-	// Asking for at least as many tasks as exist returns everything.
+	// The next page: the oldest task plus the loose events before t2.
+	if got := contents(2, 2); got != "before t1 before t2 t1" {
+		t.Fatalf("second page: %q", got)
+	}
+	if got := contents(3, 2); got != "" {
+		t.Fatalf("past the end: %q", got)
+	}
+	// Asking for every task returns everything.
 	want := "before t1 before t2 before t3 t1 t2 t3 after"
-	if got := contents(3); got != want {
+	if got := contents(0, 3); got != want {
 		t.Fatalf("3 tasks: %q", got)
 	}
-	if got := contents(0); got != want {
+	if got := contents(0, 0); got != want {
 		t.Fatalf("all: %q", got)
+	}
+}
+
+func TestLateEventsForPrunedTasksAreDropped(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetTaskRetention(1); err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, title := range []string{"a", "b"} {
+		task, err := s.CreateTask("a1", "manual", title, "in", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.ClaimNextTask("a1")
+		if err := s.FinishTask(task.ID, "done", "", ""); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, task.ID)
+		time.Sleep(time.Millisecond)
+	}
+	// Task a was pruned when b finished; another agent's task isn't a1's.
+	other, err := s.CreateTask("a2", "manual", "x", "in", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{ids[0], other.ID, "missing"} {
+		if got := s.AppendEvents("a1", id, []model.Event{{Type: "log", Content: "late"}}); len(got) != 0 {
+			t.Fatalf("event for %s was kept", id)
+		}
+	}
+	if got := s.AppendEvents("a1", ids[1], []model.Event{{Type: "log", Content: "kept"}}); len(got) != 1 {
+		t.Fatal("event for a live task was dropped")
+	}
+	for _, e := range s.EventsSince("a1", 0) {
+		if e.Content == "late" {
+			t.Fatalf("late event stored: %+v", e)
+		}
 	}
 }
 

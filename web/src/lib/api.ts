@@ -272,8 +272,10 @@ export const api = {
 	createTask: (id: string, input: string, title?: string) =>
 		req<Task>(`/api/agents/${id}/tasks`, json('POST')({ input, title })),
 	events: (id: string, since = 0) => req<AgentEvent[]>(`/api/agents/${id}/events?since=${since}`),
-	// Events of the agent's newest `tasks` tasks, plus the loose ones since.
-	taskEvents: (id: string, tasks: number) => req<AgentEvent[]>(`/api/agents/${id}/events?tasks=${tasks}`),
+	// Events of one page of the agent's tasks (newest first), plus the loose
+	// ones from that span.
+	taskEvents: (id: string, offset: number, tasks: number) =>
+		req<AgentEvent[]>(`/api/agents/${id}/events?tasks=${tasks}&offset=${offset}`),
 	accountKinds: () => req<AccountKindInfo[]>('/api/account-kinds'),
 	accounts: () => req<AccountView[]>('/api/accounts'),
 	account: (id: string) => req<AccountView>(`/api/accounts/${id}`),

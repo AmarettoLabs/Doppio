@@ -297,10 +297,16 @@ func TestEventsByTasks(t *testing.T) {
 	if evs, code := get("?tasks=3"); code != 200 || len(evs) != 3 || evs[0].Content != "t4" || evs[2].Content != "t6" {
 		t.Fatalf("tasks=3: %d %+v", code, evs)
 	}
+	if evs, code := get("?tasks=3&offset=3"); code != 200 || len(evs) != 3 || evs[0].Content != "t1" || evs[2].Content != "t3" {
+		t.Fatalf("tasks=3&offset=3: %d %+v", code, evs)
+	}
+	if evs, code := get("?tasks=5&offset=5"); code != 200 || len(evs) != 2 || evs[0].Content != "t0" {
+		t.Fatalf("last page: %d %+v", code, evs)
+	}
 	if evs, code := get(""); code != 200 || len(evs) != 7 {
 		t.Fatalf("no window: %d %d events", code, len(evs))
 	}
-	for _, q := range []string{"?tasks=0", "?tasks=x", fmt.Sprintf("?tasks=%d", maxTaskPage+1)} {
+	for _, q := range []string{"?tasks=0", "?tasks=x", fmt.Sprintf("?tasks=%d", maxTaskPage+1), "?tasks=5&offset=-1", "?tasks=5&offset=x"} {
 		if _, code := get(q); code != 400 {
 			t.Fatalf("%s: got %d, want 400", q, code)
 		}

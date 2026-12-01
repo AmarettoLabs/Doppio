@@ -9,6 +9,10 @@
 	let tasks = $state<Task[]>([]);
 	let taskTotal = $state(0);
 	let taskShown = $state(PAGE); // newest N; "Load older" adds a page
+	// The poll refreshes at most the newest POLLED rows; older pages are
+	// fetched once and kept as they are (finished tasks don't change).
+	const POLLED = 100;
+	let olderTasks = $state<Task[]>([]);
 	let loadingOlder = $state(false);
 	let events = $state<AgentEvent[]>([]);
 	let error = $state('');
@@ -23,9 +27,10 @@
 	async function load() {
 		try {
 			agent = await api.agent(id);
-			// The poll re-fetches only the tasks on screen, newest first.
-			const p = await api.tasks(id, 0, taskShown);
-			tasks = p.tasks;
+			// The poll re-fetches the newest rows on screen (up to POLLED).
+			const p = await api.tasks(id, 0, Math.min(taskShown, POLLED));
+			const head = new Set(p.tasks.map((t) => t.id));
+			tasks = [...p.tasks, ...olderTasks.filter((t) => !head.has(t.id))];
 			taskTotal = p.total;
 			error = '';
 		} catch (e) {
@@ -34,16 +39,21 @@
 	}
 
 	async function loadOlder() {
-		// Fetch the older tasks' logs first and widen the table only once they
-		// arrive, so a failed fetch leaves Load older there to retry. The
-		// stream replays only the newest tasks' logs.
-		const shown = taskShown + PAGE;
+		// Fetch the next page of tasks and their logs, and widen the table
+		// only once both arrive, so a failed fetch leaves Load older there to
+		// retry. The stream replays only the newest tasks' logs.
+		const offset = taskShown;
 		const generation = streamGeneration;
 		loadingOlder = true;
 		try {
-			const older = await api.taskEvents(id, shown);
+			const [older, page] = await Promise.all([
+				api.taskEvents(id, offset, PAGE),
+				api.tasks(id, offset, PAGE)
+			]);
 			if (generation === streamGeneration) {
-				taskShown = shown;
+				taskShown = offset + PAGE;
+				// Rows past POLLED aren't refreshed by the poll: keep this page's.
+				olderTasks = [...olderTasks, ...page.tasks.slice(Math.max(0, POLLED - offset))];
 				addEvents(older);
 				await load();
 			}
@@ -56,6 +66,7 @@
 
 	function showFewer() {
 		taskShown = PAGE;
+		olderTasks = [];
 		load();
 		streamGeneration++; // drop an older-log request still in flight
 		streamKey++; // reconnect: the replay holds only the newest tasks' logs
@@ -277,7 +288,7 @@
 			<div class="row pager">
 				<span class="muted">{tasks.length} of {taskTotal}</span>
 				{#if tasks.length < taskTotal}
-					<button class="ghost" onclick={loadOlder} disabled={loadingOlder || taskShown >= 500}>
+					<button class="ghost" onclick={loadOlder} disabled={loadingOlder}>
 						{#if loadingOlder}<span class="spinner"></span>Loading…{:else}Load older{/if}
 					</button>
 				{/if}

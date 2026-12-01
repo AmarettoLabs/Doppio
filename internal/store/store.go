@@ -345,6 +345,13 @@ func (s *Store) FinishTask(id, status, output, errMsg string) error {
 func (s *Store) AppendEvents(agentID, taskID string, evs []model.Event) []model.Event {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if taskID != "" {
+		// A late event for a pruned (or another agent's) task: drop it
+		// rather than keep a log line no task owns.
+		if t := s.data.Tasks[taskID]; t == nil || t.AgentID != agentID {
+			return []model.Event{}
+		}
+	}
 	out := make([]model.Event, 0, len(evs))
 	for i := range evs {
 		ev := evs[i]
@@ -397,11 +404,12 @@ func (s *Store) requeueRunning(agentID string) []*model.Task {
 	return out
 }
 
-// RecentEvents returns the events of the agent's newest n tasks (by creation)
-// plus its events not tied to a task since the oldest of those, in order.
-// With n tasks or fewer (or n <= 0) it returns every event of its tasks and
-// every loose one.
-func (s *Store) RecentEvents(agentID string, n int) []model.Event {
+// TaskEvents returns the events of one page of the agent's tasks, newest
+// first: tasks offset..offset+n-1 by creation time, plus the events not tied
+// to a task from the page's time span (since its oldest task, before the next
+// newer task). The last page reaches back to the oldest loose event; n <= 0
+// takes every task from offset on.
+func (s *Store) TaskEvents(agentID string, offset, n int) []model.Event {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var tasks []*model.Task
@@ -411,18 +419,31 @@ func (s *Store) RecentEvents(agentID string, n int) []model.Event {
 		}
 	}
 	sort.Slice(tasks, func(i, j int) bool { return tasks[i].CreatedAt.After(tasks[j].CreatedAt) })
-	var cutoff time.Time
-	if n > 0 && len(tasks) > n {
-		cutoff = tasks[n-1].CreatedAt
-		tasks = tasks[:n]
+	offset = min(max(offset, 0), len(tasks))
+	end := len(tasks)
+	if n > 0 {
+		end = min(offset+n, len(tasks))
 	}
-	ids := make(map[string]bool, len(tasks))
-	for _, t := range tasks {
+	if offset == end && len(tasks) > 0 {
+		return []model.Event{} // past the last task: the last page had the rest
+	}
+	var from, until time.Time // loose events in [from, until); zero = unbounded
+	if end < len(tasks) {
+		from = tasks[end-1].CreatedAt
+	}
+	if offset > 0 {
+		until = tasks[offset-1].CreatedAt
+	}
+	ids := make(map[string]bool, end-offset)
+	for _, t := range tasks[offset:end] {
 		ids[t.ID] = true
 	}
 	out := make([]model.Event, 0)
 	for _, e := range s.data.Events {
-		if e.AgentID == agentID && (ids[e.TaskID] || e.TaskID == "" && !e.TS.Before(cutoff)) {
+		if e.AgentID != agentID {
+			continue
+		}
+		if ids[e.TaskID] || e.TaskID == "" && !e.TS.Before(from) && (until.IsZero() || e.TS.Before(until)) {
 			out = append(out, e)
 		}
 	}

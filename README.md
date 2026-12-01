@@ -117,11 +117,12 @@ done and the agent page shows "Restart pending" meanwhile.
 
 Gitea works like GitHub, but the agent's **git base URL is required**: the
 server's URL, e.g. `https://gitea.example.com` (there is no public default
-server). Reviews are posted with Gitea's events (`APPROVED` / `REQUEST_CHANGES`
+server; an `http://` URL works too, and the git credentials follow its
+scheme). Reviews are posted with Gitea's events (`APPROVED` / `REQUEST_CHANGES`
 / `COMMENT`), CI results come from the head commit's combined status, and CLI
-engines open PRs with `curl` against `<base>/api/v1` and the task's
-`GITEA_TOKEN`. The details are in the [Gitea section of
-docs/github.md](docs/github.md#gitea).
+engines open PRs with `gt` (Gitea's CLI, in the image) using the task's
+`GITEA_TOKEN` and `GITEA_INSTANCE_URL` (the base URL). The details are in the
+[Gitea section of docs/github.md](docs/github.md#gitea).
 
 ## Accounts
 
@@ -187,8 +188,8 @@ local LLM behind such an API, and **Codex CLI** (`codex exec --json
 --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --ephemeral
 -C <repo> -m <model> -o <file> -`, prompt on stdin), logged in with a ChatGPT
 account. Claude Code is listed in the agent form and will become selectable
-when it's added; the agent image already ships it, with `gh` and `glab` to
-open pull/merge requests. Whatever the engine, the worker handles the git side: triggers,
+when it's added; the agent image already ships it, with `gh`, `glab` and `gt`
+(Gitea's CLI) to open pull/merge requests. Whatever the engine, the worker handles the git side: triggers,
 workspace, guidance and posting the answer.
 
 The Doppio loop calls the model's tools with the provider's built-in tool
@@ -205,7 +206,7 @@ picks up from there. Vibe's own sandbox and approval prompts stay off
 worker streams Vibe's output to the portal (assistant text, tool calls and
 results), takes its final message as the task's answer, and reads Vibe's
 `export.json` (`--output-dir`) for the outcome and the token usage shown on
-the task. Pull/merge requests are opened with `gh` / `glab` — the playbooks
+the task. Pull/merge requests are opened with `gh` / `glab` / `gt` — the playbooks
 say so for CLI engines.
 
 Vibe has its own names for the models a Mistral subscription covers

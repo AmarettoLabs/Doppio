@@ -85,9 +85,9 @@ The same settings apply, with these differences:
 
 The same settings apply, with these differences:
 - the base URL is required and is the Gitea server (`/api/v1` is added); it may include a subpath (`https://example.com/gitea`);
-- the token is sent as `Authorization: token <token>`, and used as the git password (`https://<login>:<token>@<host>`) for clone and push;
+- the token is sent as `Authorization: token <token>`, and used as the git password (`<scheme>://<login>:<token>@<host>` for clone and push — the scheme comes from the base URL, so an `http://` server works, port included);
 - assignments and mentions are found by listing the repo's open issues (`assigned_by` / `mentioned_by`); review requests and assigned PRs by matching `requested_reviewers` / `assignees` on the repo's open PRs;
 - a review is posted with the event `APPROVED`, `REQUEST_CHANGES` or `COMMENT`; when Gitea refuses the event (for example on the agent's own PR), it falls back to `COMMENT`;
 - PR URLs are `/{owner}/{repo}/pulls/{n}`;
 - CI results come from the head commit's combined status (`/commits/{sha}/status`); a `warning` status counts as failed;
-- CLI engines open the PR with `curl` against `<base>/api/v1/repos/{repo}/pulls` and the task's `GITEA_TOKEN` (there is no `gh`/`glab` in the image).
+- CLI engines open the PR with `gt` (the official Gitea CLI, in the image; there is no `gh`/`glab` for Gitea), using the task's `GITEA_TOKEN` and `GITEA_INSTANCE_URL` (the base URL); `gt pr create --no-input --head <branch> --base <base> --title ... --body ...` opens it and prints its URL.

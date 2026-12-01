@@ -19,8 +19,8 @@ today it handles around 20% of them.
 Doppio is a web portal to create, deploy, track and manage those agents. Each
 agent gets a name, a persona, a standing task, a model (OpenAI / Anthropic /
 Mistral or any custom `provider/model` + token), email addresses, and its own
-GitHub/GitLab account (login + token + repos to watch). One click deploys it as
-a Docker container; the worker polls GitHub/GitLab for the work its owner
+GitHub/GitLab/Gitea account (login + token + repos to watch). One click deploys it as
+a Docker container; the worker polls GitHub/GitLab/Gitea for the work its owner
 hands it (review requests, mentions, assigned issues and PRs), does it through
 its model (with a tool loop: shell, file edits, opening PRs), and streams
 everything live to the portal.
@@ -53,8 +53,8 @@ from the portal).
 
 ## What agents respond to
 
-For the GitHub settings and how agents pick up work, step by step, see
-[docs/github.md](docs/github.md).
+For the git provider settings and how agents pick up work, step by step, see
+[docs/github.md](docs/github.md) (GitHub, GitLab and Gitea).
 
 Each agent has an **owner** (a git login) and a set of **triggers**. It only
 acts when the owner asks: the owner must have assigned it, requested its
@@ -63,7 +63,7 @@ ignored and logged in the agent's event stream.
 
 | Trigger | What the agent does |
 | --- | --- |
-| Review requests | Checks out the PR, reviews it against the repo's guidance and submits a GitHub review: approve, request changes or comment, from the verdict line the agent ends with (on GitLab, a note plus an approval). Only the text after the agent's `REVIEW:` line is posted. Never pushes. |
+| Review requests | Checks out the PR, reviews it against the repo's guidance and submits a GitHub review: approve, request changes or comment, from the verdict line the agent ends with (on GitLab, a note plus an approval; on Gitea, a review with the matching event). Only the text after the agent's `REVIEW:` line is posted. Never pushes. |
 | Mentions | Answers in a comment. Never changes code. |
 | Assigned issues | Works on a `<login>/<number>-<slug>` branch, implements and tests the change, pushes and opens a PR with `Closes #<number>`, then comments with the link. If the issue is blocked or unclear, it asks instead. |
 | Assigned PRs | Checks out the PR's branch, addresses the owner's review comments and pushes. |
@@ -112,6 +112,16 @@ one per trigger, each with the model that suits the job.
 Saving a running agent's settings restarts its container so they take effect.
 If the agent is busy (a task, or a git check), the restart waits until it's
 done and the agent page shows "Restart pending" meanwhile.
+
+### Gitea
+
+Gitea works like GitHub, but the agent's **git base URL is required**: the
+server's URL, e.g. `https://gitea.example.com` (there is no public default
+server). Reviews are posted with Gitea's events (`APPROVED` / `REQUEST_CHANGES`
+/ `COMMENT`), CI results come from the head commit's combined status, and CLI
+engines open PRs with `curl` against `<base>/api/v1` and the task's
+`GITEA_TOKEN`. The details are in the [Gitea section of
+docs/github.md](docs/github.md#gitea).
 
 ## Accounts
 

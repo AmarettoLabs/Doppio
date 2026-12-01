@@ -1683,11 +1683,13 @@ TOOL_DEFS = {
     },
     "read_file": {
         "name": "read_file",
-        "description": "Read a file under /agent/workspace (lines optional; long files are shown in parts)",
+        "description": "Read a workspace file or an assigned skill file "
+                       "(lines optional; long files are shown in parts)",
         "parameters": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "File path, relative to /agent/workspace"},
+                "path": {"type": "string", "description": "Path relative to /agent/workspace, "
+                                                          "or the absolute skill path exactly as supplied"},
                 "start_line": {"type": "integer", "description": "First line to read (1-based)"},
                 "end_line": {"type": "integer", "description": "Last line to read (inclusive)"},
             },
@@ -1728,7 +1730,7 @@ TOOL_SPEC = """You can act with tools. Each turn, reply with EITHER:
 - a final plain-text answer (no JSON block), or
 - exactly one tool call in a ```json fenced block:
   {"tool":"shell","command":"..."}                     run a shell command in /agent/workspace (the task says what git credentials it comes with; for git tasks the repository is already cloned and checked out under repos/<name>, see the task — do NOT clone again)
-  {"tool":"read_file","path":"...","start_line":1,"end_line":400}   read a file under /agent/workspace (lines optional; long files are shown in parts)
+  {"tool":"read_file","path":"...","start_line":1,"end_line":400}   read a file under /agent/workspace or use the absolute skill path exactly as supplied (lines optional; long files are shown in parts)
   {"tool":"write_file","path":"...","content":"..."}   write a file under /agent/workspace
   {"tool":"create_pr","repo":"owner/repo","head":"your-branch","base":"main","title":"...","body":"..."}
 Rules: one tool call per turn, wait for its result, keep going until the work is done, then give a short plain-text summary. Work on your own branch; never push to main/master. Repos you watch: {repos}.

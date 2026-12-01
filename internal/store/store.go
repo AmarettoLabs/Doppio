@@ -33,7 +33,7 @@ type Store struct {
 	dir       string
 	path      string
 	data      Data
-	keepTasks int // max finished tasks kept per agent; 0 = unlimited
+	keepTasks int // max finished tasks kept per agent (1..MaxTaskRetention)
 }
 
 // MaxTaskRetention is the most finished tasks an agent keeps: Doppio is a

@@ -62,7 +62,14 @@
 		streamKey++; // reconnect: the replay holds only the newest tasks' logs
 	}
 
+	let shownFor = ''; // the agent taskShown belongs to
 	$effect(() => {
+		// Another agent's page starts again at one page of tasks, matching
+		// the stream's replay.
+		if (id !== shownFor) {
+			shownFor = id;
+			taskShown = PAGE;
+		}
 		load();
 		const t = setInterval(load, 5000);
 		return () => clearInterval(t);
@@ -278,7 +285,7 @@
 			<div class="row pager">
 				<span class="muted">{tasks.length} of {taskTotal}</span>
 				{#if tasks.length < taskTotal}
-					<button class="ghost" onclick={loadOlder} disabled={loadingOlder}>
+					<button class="ghost" onclick={loadOlder} disabled={loadingOlder || taskShown >= 500}>
 						{#if loadingOlder}<span class="spinner"></span>Loading…{:else}Load older{/if}
 					</button>
 				{/if}

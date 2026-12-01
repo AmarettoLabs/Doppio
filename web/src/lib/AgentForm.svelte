@@ -90,6 +90,10 @@
 			error = 'Pick at least one trigger.';
 			return;
 		}
+		if (gitProvider === 'gitea' && !gitBaseURL.trim()) {
+			error = 'Git base URL is required for Gitea (the server\'s URL, e.g. https://gitea.example.com).';
+			return;
+		}
 		saving = true;
 		try {
 			await onsubmit({
@@ -218,8 +222,8 @@
 	</div>
 	{#if gitProvider !== 'none'}
 		<div class="field">
-			<label for="f-gitbase">Git base URL (GitHub: leave empty; self-hosted GitLab: https://gitlab.example.com)</label>
-			<input id="f-gitbase" type="text" bind:value={gitBaseURL} placeholder="https://gitlab.com" />
+			<label for="f-gitbase">Git base URL (GitHub: leave empty; self-hosted GitLab: https://gitlab.example.com; Gitea: required, the server's URL, e.g. https://gitea.example.com)</label>
+			<input id="f-gitbase" type="text" bind:value={gitBaseURL} placeholder={gitProvider === 'gitea' ? 'https://gitea.example.com' : 'https://gitlab.com'} required={gitProvider === 'gitea'} />
 		</div>
 		<div class="field">
 			<label for="f-gittoken">Access token of the agent's git account {initial ? '(leave empty to keep the stored token)' : ''}</label>

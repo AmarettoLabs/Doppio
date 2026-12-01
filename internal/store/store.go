@@ -17,6 +17,7 @@ import (
 
 // Data is the persisted state.
 type Data struct {
+	Skills      map[string]*model.Skill `json:"skills,omitempty"`
 	Agents      map[string]*model.Agent `json:"agents"`
 	Tasks       map[string]*model.Task  `json:"tasks"`
 	Events      []model.Event           `json:"events"`
@@ -158,6 +159,7 @@ func (s *Store) Agents() []*model.Agent {
 	out := make([]*model.Agent, 0, len(s.data.Agents))
 	for _, a := range s.data.Agents {
 		c := *a
+		c.Skills = cloneAssignments(a.Skills)
 		out = append(out, &c)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
@@ -175,14 +177,21 @@ func (s *Store) GetAgent(id string) *model.Agent {
 		return nil
 	}
 	c := *a
+	c.Skills = cloneAssignments(a.Skills)
 	return &c
 }
 
-// UpsertAgent inserts or replaces an agent.
+// UpsertAgent inserts or replaces an agent. Only SetAgentSkills and
+// DeleteSkill change the assignments of an existing agent.
 func (s *Store) UpsertAgent(a *model.Agent) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c := *a
+	if old := s.data.Agents[a.ID]; old != nil {
+		c.Skills = old.Skills
+	} else {
+		c.Skills = cloneAssignments(a.Skills)
+	}
 	s.data.Agents[a.ID] = &c
 	return s.saveLocked()
 }

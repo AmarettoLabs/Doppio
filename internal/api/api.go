@@ -815,7 +815,9 @@ func (s *Server) start(id string) (*model.Agent, int, error) {
 	a.RestartPending = false
 	a.UpdatedAt = time.Now().UTC()
 	_ = s.store.UpsertAgent(a)
-	s.store.AppendEvents(id, "", []model.Event{{Type: "status", Content: "container started: " + cid[:12]}})
+	for _, ev := range s.store.AppendEvents(id, "", []model.Event{{Type: "status", Content: "container started: " + cid[:12]}}) {
+		s.broker.publish(id, ev)
+	}
 	// A fresh worker means in-flight tasks lost their context: requeue them.
 	for _, t := range s.store.RequeueRunningTasksFor(id) {
 		evs := s.store.AppendEvents(id, t.ID, []model.Event{{Type: "status", Content: "task requeued: agent restarted, context starts fresh"}})
@@ -823,7 +825,6 @@ func (s *Server) start(id string) (*model.Agent, int, error) {
 			s.broker.publish(id, ev)
 		}
 	}
-	s.broker.publish(id, model.Event{AgentID: id, Type: "status", Content: "container started"})
 	return a, http.StatusOK, nil
 }
 
@@ -945,9 +946,8 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, t)
 }
 
-// handleEvents returns the agent's events: with ?tasks=N[&offset=M] those of
-// one page of its tasks, newest first (and the loose ones from that span),
-// otherwise those after ?since=<id>.
+// handleEvents returns the agent's events: with ?tasks=N those of its newest
+// N tasks (and the loose ones since), otherwise those after ?since=<id>.
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	q := r.URL.Query()
@@ -957,14 +957,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, fmt.Sprintf("tasks must be between 1 and %d", maxTaskPage))
 			return
 		}
-		offset := 0
-		if v := q.Get("offset"); v != "" {
-			if offset, err = strconv.Atoi(v); err != nil || offset < 0 {
-				writeErr(w, http.StatusBadRequest, "offset must be a number >= 0")
-				return
-			}
-		}
-		writeJSON(w, http.StatusOK, s.store.TaskEvents(id, offset, n))
+		writeJSON(w, http.StatusOK, s.store.TaskEvents(id, 0, n))
 		return
 	}
 	var since int64
@@ -993,22 +986,22 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush()
 	}
 	// Subscribe before taking the snapshot, so an event appended in between
-	// is in one or the other; live events the snapshot already had are
-	// skipped by ID. The replay holds only the newest tasks' events; the page
-	// loads older ones on request (GET /events?tasks=N&offset=M).
+	// is in one or the other; a live event the replay already sent is
+	// skipped. The replay holds only the newest tasks' events; the page loads
+	// older ones on request (GET /events?tasks=N).
 	ch := s.broker.subscribe(id)
 	defer s.broker.unsubscribe(id, ch)
-	var last int64
+	sent := map[int64]bool{}
 	for _, ev := range s.store.TaskEvents(id, 0, defaultTaskPage) {
 		send(ev)
-		last = max(last, ev.ID)
+		sent[ev.ID] = true
 	}
 	for {
 		select {
 		case <-r.Context().Done():
 			return
 		case ev := <-ch:
-			if ev.ID > last {
+			if !sent[ev.ID] {
 				send(ev)
 			}
 		}

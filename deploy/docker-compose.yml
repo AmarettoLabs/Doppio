@@ -60,8 +60,8 @@ services:
       AGENT_MEMORY: ${AGENT_MEMORY:-}
       AGENT_CPUS: ${AGENT_CPUS:-}
       AGENT_PIDS_LIMIT: ${AGENT_PIDS_LIMIT:-}
-      # Finished tasks kept per agent, each with its log; older ones are
-      # deleted (0 = keep everything).
+      # Finished tasks kept per agent, each with its log (1-50); older ones
+      # are deleted for good.
       MAX_TASKS_PER_AGENT: ${MAX_TASKS_PER_AGENT:-5}
     networks:
       - agents

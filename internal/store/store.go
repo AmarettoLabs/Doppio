@@ -36,6 +36,10 @@ type Store struct {
 	keepTasks int // max finished tasks kept per agent; 0 = unlimited
 }
 
+// MaxTaskRetention is the most finished tasks an agent keeps: Doppio is a
+// development tool, and older history isn't worth the disk (git has it).
+const MaxTaskRetention = 50
+
 // keepLooseEvents caps the events not tied to a task (git checks, container
 // restarts) kept per agent. A task's own events live as long as the task.
 const keepLooseEvents = 500
@@ -44,13 +48,13 @@ const keepLooseEvents = 500
 func (s *Store) Dir() string { return s.dir }
 
 // SetTaskRetention caps how many finished (done/failed) tasks are kept per
-// agent (0 = unlimited) and prunes the oldest right away, together with their
-// events. Pending and running tasks are never pruned. Later finishes prune as
+// agent (1..MaxTaskRetention; anything else is clamped into that range) and
+// prunes the oldest right away, together with their events. Pending and running tasks are never pruned. Later finishes prune as
 // they happen.
 func (s *Store) SetTaskRetention(keep int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.keepTasks = keep
+	s.keepTasks = min(max(keep, 1), MaxTaskRetention)
 	agents := map[string]bool{}
 	for _, t := range s.data.Tasks {
 		agents[t.AgentID] = true

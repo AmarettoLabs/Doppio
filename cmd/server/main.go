@@ -11,7 +11,7 @@
 //	AGENT_NETWORK    shared docker network for agents (default doppio_agents)
 //	MANAGER_URL      URL agent containers use to reach this API (default http://manager:8080)
 //	PORTAL_PASSWORD  if set, the portal requires login with this password
-//	MAX_TASKS_PER_AGENT  finished tasks (and their logs) kept per agent (default 5, 0 = unlimited)
+//	MAX_TASKS_PER_AGENT  finished tasks (and their logs) kept per agent (default 5, at most 50)
 //	DOCKER_BIN       docker CLI binary (default docker)
 //	AGENT_EXTRA_HOSTS  "host:ip" entries (comma-separated) added to agents' /etc/hosts
 //	AGENT_CA_BUNDLE  PEM file of extra CA certificates agents trust (path as seen by the manager)
@@ -79,13 +79,13 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	// Cap the finished tasks kept per agent, logs included (0 = keep
-	// everything); pending and running ones always stay.
+	// Finished tasks kept per agent, logs included; older ones are deleted
+	// for good. Pending and running ones always stay.
 	taskRetention := 5
 	if v := os.Getenv("MAX_TASKS_PER_AGENT"); v != "" {
 		n, err := strconv.Atoi(v)
-		if err != nil || n < 0 {
-			log.Fatalf("MAX_TASKS_PER_AGENT must be a number >= 0, got %q", v)
+		if err != nil || n < 1 || n > store.MaxTaskRetention {
+			log.Fatalf("MAX_TASKS_PER_AGENT must be between 1 and %d, got %q", store.MaxTaskRetention, v)
 		}
 		taskRetention = n
 	}

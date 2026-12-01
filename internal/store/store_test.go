@@ -271,3 +271,18 @@ func TestTaskRetentionSavesTasksWithoutEvents(t *testing.T) {
 		t.Fatalf("after reopen: %d tasks", len(got))
 	}
 }
+
+func TestTaskRetentionIsClampedToMax(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, keep := range []int{0, -3, MaxTaskRetention + 10} {
+		if err := s.SetTaskRetention(keep); err != nil {
+			t.Fatal(err)
+		}
+		if s.keepTasks < 1 || s.keepTasks > MaxTaskRetention {
+			t.Fatalf("keep %d: got %d", keep, s.keepTasks)
+		}
+	}
+}

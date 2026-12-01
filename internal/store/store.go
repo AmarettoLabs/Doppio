@@ -33,7 +33,7 @@ type Store struct {
 	dir       string
 	path      string
 	data      Data
-	keepTasks int // max finished tasks kept per agent (1..MaxTaskRetention)
+	keepTasks int // max finished tasks kept per agent (1..MaxTaskRetention; 0 until SetTaskRetention)
 }
 
 // MaxTaskRetention is the most finished tasks an agent keeps: Doppio is a
@@ -46,15 +46,17 @@ const keepLooseEvents = 500
 
 // keepTaskEvents caps the events kept per task: a runaway task (huge build
 // output) keeps its newest lines instead of growing the store without limit.
-const keepTaskEvents = 2000
+const keepTaskEvents = 1000
 
 // Dir is the directory the store was opened in (secrets live under it).
 func (s *Store) Dir() string { return s.dir }
 
 // SetTaskRetention caps how many finished (done/failed) tasks are kept per
-// agent (1..MaxTaskRetention; anything else is clamped into that range) and
-// prunes the oldest right away, together with their events. Pending and running tasks are never pruned. Later finishes prune as
-// they happen.
+// agent (1..MaxTaskRetention; the server refuses other values, and the store
+// clamps them into that range) and prunes the oldest right away, together
+// with their events; it also trims every task's log to keepTaskEvents.
+// Pending and running tasks are never pruned. Later finishes prune as they
+// happen.
 func (s *Store) SetTaskRetention(keep int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -71,6 +73,10 @@ func (s *Store) SetTaskRetention(keep int) error {
 		tasks := s.pruneTasksLocked(id)
 		events := s.pruneEventsLocked(id)
 		pruned = pruned || tasks || events
+	}
+	// Logs stored before the per-task cap existed (or under a higher one).
+	if s.trimTaskEventsLocked() {
+		pruned = true
 	}
 	if !pruned {
 		return nil
@@ -112,7 +118,7 @@ func (s *Store) pruneEventsLocked(agentID string) bool {
 // pruneTasksLocked drops an agent's oldest finished tasks beyond keepTasks,
 // reporting whether it dropped any.
 func (s *Store) pruneTasksLocked(agentID string) bool {
-	if s.keepTasks <= 0 {
+	if s.keepTasks <= 0 { // SetTaskRetention not called: keep everything
 		return false
 	}
 	var finished []*model.Task
@@ -382,6 +388,35 @@ func (s *Store) AppendEvents(agentID, taskID string, evs []model.Event) []model.
 	}
 	_ = s.saveLocked()
 	return out
+}
+
+// trimTaskEventsLocked drops every task's oldest events beyond
+// keepTaskEvents in one pass, reporting whether it dropped any.
+func (s *Store) trimTaskEventsLocked() bool {
+	drop := map[string]int{}
+	for _, e := range s.data.Events {
+		if e.TaskID != "" {
+			drop[e.TaskID]++
+		}
+	}
+	over := false
+	for id, n := range drop {
+		drop[id] = n - keepTaskEvents
+		over = over || n > keepTaskEvents
+	}
+	if !over {
+		return false
+	}
+	kept := make([]model.Event, 0, len(s.data.Events))
+	for _, e := range s.data.Events {
+		if e.TaskID != "" && drop[e.TaskID] > 0 {
+			drop[e.TaskID]--
+			continue
+		}
+		kept = append(kept, e)
+	}
+	s.data.Events = kept
+	return true
 }
 
 // pruneTaskEventsLocked drops a task's oldest events beyond keepTaskEvents.

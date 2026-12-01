@@ -236,7 +236,7 @@ const json = (method: string) => (body: unknown) => ({
 	body: JSON.stringify(body)
 });
 
-/** One page of an agent's tasks, newest first; total counts them all. */
+/** Every queued task, then one page of saved (running or finished) ones, newest first. */
 export interface TaskPage {
 	tasks: Task[]; // every queued task, then one page of saved ones
 	total: number; // saved (running or finished) tasks

@@ -443,7 +443,9 @@ type broker struct {
 func newBroker() *broker { return &broker{subs: map[string]map[chan model.Event]struct{}{}} }
 
 func (b *broker) subscribe(agentID string) chan model.Event {
-	ch := make(chan model.Event, 256)
+	// Room for what a busy task logs while a new page's replay is still
+	// being sent: publish drops events for a full channel.
+	ch := make(chan model.Event, 4096)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.subs[agentID] == nil {
@@ -871,7 +873,6 @@ const (
 	maxTaskPage     = 500
 )
 
-// taskPage is one page of an agent's tasks, newest first; Total counts them all.
 // taskPage is one page of an agent's saved (running or finished) tasks,
 // after all its queued (pending) ones: queued tasks are always listed and
 // don't count towards the page or the total, matching the event stream.

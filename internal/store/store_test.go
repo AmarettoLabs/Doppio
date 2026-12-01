@@ -333,3 +333,31 @@ func TestTaskRetentionIsClampedToMax(t *testing.T) {
 		}
 	}
 }
+
+func TestTaskRetentionTrimsOversizedLogs(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := s.CreateTask("a1", "manual", "old", "in", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A log stored before the per-task cap existed.
+	for i := 0; i < keepTaskEvents+5; i++ {
+		s.data.Events = append(s.data.Events, model.Event{ID: int64(i + 1), AgentID: "a1", TaskID: task.ID, Content: fmt.Sprint(i)})
+	}
+	s.data.Events = append(s.data.Events, model.Event{ID: int64(keepTaskEvents + 6), AgentID: "a1", Content: "loose"})
+	if err := s.SetTaskRetention(5); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs := reopened.EventsSince("a1", 0)
+	if len(evs) != keepTaskEvents+1 || evs[0].Content != "5" || evs[len(evs)-1].Content != "loose" {
+		t.Fatalf("got %d events, first %q", len(evs), evs[0].Content)
+	}
+}

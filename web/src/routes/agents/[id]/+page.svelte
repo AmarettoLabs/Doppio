@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { tick } from 'svelte';
 	import { page } from '$app/state';
 	import { api, TRIGGERS, type AgentEvent, type AgentView, type Task } from '#lib/api';
 	import AgentSkills from '#lib/AgentSkills.svelte';
@@ -112,7 +113,13 @@
 			last = ev.id;
 		}
 		if (!ordered) merged.sort((a, b) => a.id - b.id);
+		// Follow new lines only when already at the bottom, and not when
+		// older logs (Load older) were added above: the reader is looking at
+		// something else then.
+		const el = streamEl;
+		const follow = ordered && (!el || el.scrollHeight - el.scrollTop - el.clientHeight < 40);
 		events = merged;
+		if (follow) tick().then(() => streamEl && (streamEl.scrollTop = streamEl.scrollHeight));
 	}
 
 	$effect(() => {
@@ -130,11 +137,6 @@
 		};
 	});
 
-	// auto-scroll the stream
-	$effect(() => {
-		events.length; // track
-		if (streamEl) streamEl.scrollTop = streamEl.scrollHeight;
-	});
 
 	const filtered = $derived(
 		events.filter((e) => {

@@ -2481,6 +2481,13 @@ class SkillDeliveryTest(unittest.TestCase):
         self.assertEqual(list(w.matching_skills([portal], review)), [])
         self.assertEqual(list(w.matching_skills([dict(portal, repos=["org/*"])], self.task)), [])
 
+    def test_matching_mixed_case_repo(self):
+        review = {"kind": "review", "source": "github:AmarettoLabs/Doppio#pull_requests:3"}
+        for pattern in ("amarettolabs/*", "aMARETTOlabs/dOP?IO"):
+            with self.subTest(pattern=pattern):
+                skill = dict(self.skill, repos=[pattern])
+                self.assertEqual(list(w.matching_skills([skill], review)), [skill])
+
     def test_matching_nested_gitlab_repo(self):
         task = {"kind": "review", "source": "gitlab:group/subgroup/project#merge_requests:3"}
         for pattern, matches in (

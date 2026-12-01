@@ -3146,11 +3146,11 @@ SKILL_DIRS = {
 
 
 def matches_skill_repo(repo, pattern):
-    parts = pattern.split("/")
+    parts = pattern.lower().split("/")
     return (
         len(repo) == len(parts)
         and not any(char in pattern for char in "[]\\")
-        and all(fnmatch.fnmatchcase(part, glob) for part, glob in zip(repo, parts))
+        and all(fnmatch.fnmatchcase(part.lower(), glob) for part, glob in zip(repo, parts))
     )
 
 

@@ -22,6 +22,7 @@ const (
 	GitNone   GitProvider = "none"
 	GitGitHub GitProvider = "github"
 	GitGitLab GitProvider = "gitlab"
+	GitGitea  GitProvider = "gitea"
 )
 
 // Trigger is a kind of git activity an agent responds to.
@@ -300,5 +301,6 @@ func GitProviders() []map[string]string {
 		{"id": string(GitNone), "name": "None"},
 		{"id": string(GitGitHub), "name": "GitHub"},
 		{"id": string(GitGitLab), "name": "GitLab"},
+		{"id": string(GitGitea), "name": "Gitea"},
 	}
 }

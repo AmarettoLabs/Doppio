@@ -368,7 +368,7 @@ their own, at pinned versions (build args at the top of the file):
 | Tool | Purpose |
 | --- | --- |
 | `claude`, `codex`, `vibe`, `qwen` | The coding CLIs, for the CLI engines. |
-| `gh`, `glab` | Opening pull/merge requests; CLI engines don't have Doppio's `create_pr` tool. |
+| `gh`, `glab`, `gt` | Opening pull/merge requests; CLI engines don't have Doppio's `create_pr` tool. |
 | `go` | Running `go test ./...` on a checkout (the version `go.mod` builds with). |
 | `make`, `gcc` | A repo's `make check`/`make test`; cgo, which `go test -race` needs. |
 | `uv` | A Python checkout's `uv sync` and `uv run ...` (ruff, mypy, pytest at the versions the project pins). Its cache, like Go's and npm's, lives in the agent's workspace. |
@@ -384,7 +384,7 @@ worker and the agents' shell use.
 
 The build is multi-stage: every download happens in a build stage (codex,
 gh/glab, Go, npm, pip), so the caches and the leftovers never reach the final
-image, which is **2.67 GB** on disk. It is dominated by the CLIs themselves
+image, which is **3.15 GB** on disk. It is dominated by the CLIs themselves
 (Claude Code ~340 MB, codex ~320 MB, Mistral Vibe ~400 MB, Qwen Code
 ~120 MB) and the Go toolchain (~250 MB). CI prints the real size
 (`docker image ls doppio-agent:ci`) on every build.

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -359,8 +360,19 @@ func (in *agentInput) validate() string {
 	if gp == "" {
 		gp = string(model.GitNone)
 	}
-	if gp != string(model.GitNone) && gp != string(model.GitGitHub) && gp != string(model.GitGitLab) {
-		return "gitProvider must be none, github or gitlab"
+	if gp != string(model.GitNone) && gp != string(model.GitGitHub) && gp != string(model.GitGitLab) && gp != string(model.GitGitea) {
+		return "gitProvider must be none, github, gitlab or gitea"
+	}
+	if gp == string(model.GitGitea) {
+		// There is no public Gitea server: the instance's URL is required.
+		base := strings.TrimSpace(in.GitBaseURL)
+		u, err := url.Parse(base)
+		if base == "" {
+			return "gitBaseURL is required for Gitea (the server's URL, e.g. https://gitea.example.com)"
+		}
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return "gitBaseURL must be an http(s) URL (e.g. https://gitea.example.com)"
+		}
 	}
 	if gp != string(model.GitNone) && (in.GitToken == "" || in.GitLogin == "") {
 		return "gitToken and gitLogin are required when a git provider is set"

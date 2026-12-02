@@ -38,6 +38,46 @@ func TestCreateAgentRequiresOwnerWithGit(t *testing.T) {
 	}
 }
 
+func TestGiteaNeedsABaseURL(t *testing.T) {
+	srv, _ := newTestServer(t, "")
+	h := srv.Handler()
+
+	gitea := func(extra string) string {
+		return `{"name":"a","persona":"p","task":"t","provider":"openai","model":"m",` +
+			`"gitProvider":"gitea","gitToken":"tok","gitLogin":"bot","gitRepos":["o/r"],"ownerLogin":"me"` +
+			extra + "}"
+	}
+	// No base URL, or not an http(s) URL: refused.
+	for _, extra := range []string{"", `,"gitBaseURL":""`, `,"gitBaseURL":"gitea.example.com"`, `,"gitBaseURL":"ftp://gitea.example.com"`} {
+		rec := do(h, "POST", "/api/agents", "", gitea(extra))
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "gitBaseURL") {
+			t.Errorf("extra %q: got %d %s", extra, rec.Code, rec.Body)
+		}
+	}
+	// An http(s) URL is accepted and stored.
+	rec := do(h, "POST", "/api/agents", "", gitea(`,"gitBaseURL":"https://gitea.example.com"`))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("gitea with base URL: got %d %s", rec.Code, rec.Body)
+	}
+	var v AgentView
+	if err := json.Unmarshal(rec.Body.Bytes(), &v); err != nil {
+		t.Fatal(err)
+	}
+	if v.GitProvider != "gitea" || v.GitBaseURL != "https://gitea.example.com" {
+		t.Fatalf("stored: provider %q base %q", v.GitProvider, v.GitBaseURL)
+	}
+	// Unknown providers are still refused.
+	rec = do(h, "POST", "/api/agents", "", `{"name":"a","persona":"p","task":"t","provider":"openai","model":"m","gitProvider":"bitbucket"}`)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "gitProvider") {
+		t.Fatalf("unknown provider: got %d %s", rec.Code, rec.Body)
+	}
+	// The catalog lists Gitea.
+	rec = do(h, "GET", "/api/providers", "", "")
+	if !strings.Contains(rec.Body.String(), `{"id":"gitea","name":"Gitea"}`) {
+		t.Fatalf("git providers: %s", rec.Body)
+	}
+}
+
 func TestAgentTriggers(t *testing.T) {
 	srv, _ := newTestServer(t, "")
 	h := srv.Handler()

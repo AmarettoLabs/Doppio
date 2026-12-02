@@ -466,6 +466,24 @@ def gl_req(agent, method, path, body=None):
     )
 
 
+def gt_base(agent):
+    """<gitBaseURL>/api/v1: Gitea's API root. Gitea has no public default
+    server, so gitBaseURL is required (the API validates it)."""
+    return (agent.get("gitBaseURL") or "").rstrip("/") + "/api/v1"
+
+
+def gt_req(agent, method, path, body=None):
+    # Gitea takes the token as the password of any user, or bare as
+    # "Authorization: token <token>".
+    return http_json(
+        method,
+        gt_base(agent) + path,
+        {"Authorization": "token " + (agent.get("gitToken") or ""),
+         "Content-Type": "application/json"},
+        body,
+    )
+
+
 def _tag(data, repo):
     out = []
     for it in (data or {}).get("items", []):
@@ -590,6 +608,45 @@ def find_git_items(agent, mgr=None):
                     log("gitlab fetch failed:", path, e)
                     if mgr:
                         mgr.emit("error", f"gitlab poll failed for {repo} ({path}): {e}")
+        elif agent.get("gitProvider") == "gitea":
+            # Gitea has no search API like GitHub's: list the repo's open
+            # items and match assignees / reviewers client-side. The PR
+            # objects carry head.sha, which review requests are keyed by.
+            for path, trigger in (
+                (f"/repos/{repo}/issues?state=open&type=issues&assigned_by={urllib.parse.quote(login)}", "assigned_issues"),
+                (f"/repos/{repo}/issues?state=open&mentioned_by={urllib.parse.quote(login)}", "mentions"),
+            ):
+                if trigger not in triggers:
+                    continue
+                try:
+                    for it in gt_list(agent, path):
+                        if it.get("state") != "open":
+                            continue
+                        # The issues endpoint returns PRs too; they carry a
+                        # pull_request object, plain issues carry null.
+                        it["_kind"] = "pull_requests" if it.get("pull_request") else "issues"
+                        it["_trigger"] = trigger
+                        it["_repo"] = repo
+                        items.append(it)
+                except Exception as e:
+                    log("gitea fetch failed:", path, e)
+                    if mgr:
+                        mgr.emit("error", f"gitea poll failed for {repo} ({path}): {e}")
+            if triggers & {"review_requests", "assigned_prs"}:
+                try:
+                    for p in gt_list(agent, f"/repos/{repo}/pulls?state=open"):
+                        # Gitea sends null (not []) when a PR has no reviewers
+                        # or assignees, and logins match case-insensitively.
+                        reviewers = [r.get("login") for r in p.get("requested_reviewers") or []]
+                        assignees = [a.get("login") for a in p.get("assignees") or []]
+                        for trigger, hit in (("review_requests", any(same_login(r, login) for r in reviewers)),
+                                             ("assigned_prs", any(same_login(a, login) for a in assignees))):
+                            if hit and trigger in triggers:
+                                items.append(dict(p, _kind="pull_requests", _repo=repo, _trigger=trigger))
+                except Exception as e:
+                    log("pulls list failed:", repo, e)
+                    if mgr:
+                        mgr.emit("error", f"gitea pulls list failed for {repo}: {e}")
     # dedupe by (repo, kind, number, trigger): the same PR can be both a
     # review request and an assigned PR, which are different jobs. Prefer the
     # copy from the PR listing: search results have no head SHA, which
@@ -648,6 +705,22 @@ def recent_comments(agent, it, n=10):
             for c in gl_list(agent, f"/api/v4/projects/{proj}/{it['_kind']}/{num}/notes?sort=asc"):
                 if not c.get("system"):
                     out.append((c.get("created_at") or "", (c.get("author") or {}).get("username", "?"), c.get("body") or ""))
+        elif agent.get("gitProvider") == "gitea":
+            base = f"/repos/{repo}"
+            for c in gt_list(agent, f"{base}/issues/{num}/comments"):
+                out.append((c.get("created_at") or "", (c.get("user") or {}).get("login", "?"), c.get("body") or ""))
+            if it.get("_kind") == "pull_requests":
+                for r in gt_list(agent, f"{base}/pulls/{num}/reviews"):
+                    if r.get("state") not in GITEA_SUBMITTED_REVIEWS:
+                        continue
+                    if r.get("body") or r.get("state") in ("APPROVED", "REQUEST_CHANGES"):
+                        out.append((r.get("submitted_at") or "", (r.get("user") or {}).get("login", "?"),
+                                    f"[review: {r.get('state', '').lower()}] {r.get('body') or ''}"))
+                    # Gitea lists review comments per review, not in one call.
+                    for c in gt_list(agent, f"{base}/pulls/{num}/reviews/{r.get('id')}/comments"):
+                        where = f"{c.get('path')}:{c.get('position') or c.get('original_position') or '?'}"
+                        out.append((c.get("created_at") or "", (c.get("user") or {}).get("login", "?"),
+                                    f"[on {where}] {c.get('body') or ''}"))
         out.sort(key=lambda x: x[0])
         return [(author, body[:1500]) for _, author, body in out[-n:]]
     except Exception as e:
@@ -677,6 +750,45 @@ def gl_list(agent, path, max_pages=10):
         if len(batch) < 100:
             break
     return out
+
+
+_gt_page_sizes = {}  # gt_base -> the server's page cap
+
+
+def gt_page_size(agent):
+    """The Gitea server's page cap ([api] MAX_RESPONSE_ITEMS, 50 by default).
+    A page shorter than the cap ends a list, so assuming 50 on a server that
+    caps lower would silently cut every list after its first page. Read once
+    per server; None (page until a page comes back empty) when unknown."""
+    base = gt_base(agent)
+    if base not in _gt_page_sizes:
+        try:
+            n = int((gt_req(agent, "GET", "/settings/api") or {}).get("max_response_items") or 0)
+        except Exception as e:
+            log("gitea api settings unavailable, paging until an empty page:", e)
+            return None  # not cached: retried on the next list
+        _gt_page_sizes[base] = n if n > 0 else None
+    return _gt_page_sizes[base]
+
+
+def gt_list(agent, path, max_pages=10):
+    """GET a paginated Gitea list endpoint, up to max_pages. A page shorter
+    than the server's page cap ends the list."""
+    out = []
+    sep = "&" if "?" in path else "?"
+    size = gt_page_size(agent)
+    for page in range(1, max_pages + 1):
+        limit = f"limit={size}&" if size else ""
+        batch = gt_req(agent, "GET", f"{path}{sep}{limit}page={page}") or []
+        out += batch
+        if not batch or (size and len(batch) < size):
+            break
+    return out
+
+
+# Gitea's review list also holds review requests (REQUEST_REVIEW) and
+# drafts (PENDING); only these states are reviews someone submitted.
+GITEA_SUBMITTED_REVIEWS = ("APPROVED", "REQUEST_CHANGES", "COMMENT")
 
 
 def item_number(it):
@@ -721,6 +833,20 @@ def _fetch_owner_activity(agent, it):
         for n in gl_list(agent, f"/api/v4/projects/{proj}/{it['_kind']}/{num}/notes?sort=asc"):
             if not n.get("system") and same_login((n.get("author") or {}).get("username"), owner):
                 out.append((n.get("created_at") or "", n.get("body") or ""))
+    elif agent.get("gitProvider") == "gitea":
+        base = f"/repos/{repo}"
+        for c in gt_list(agent, f"{base}/issues/{num}/comments"):
+            if same_login((c.get("user") or {}).get("login"), owner):
+                out.append((c.get("created_at") or "", c.get("body") or ""))
+        if it.get("_kind") == "pull_requests":
+            for r in gt_list(agent, f"{base}/pulls/{num}/reviews"):
+                if r.get("state") not in GITEA_SUBMITTED_REVIEWS:
+                    continue
+                if same_login((r.get("user") or {}).get("login"), owner) and r.get("submitted_at"):
+                    out.append((r["submitted_at"], r.get("body") or ""))
+                for c in gt_list(agent, f"{base}/pulls/{num}/reviews/{r.get('id')}/comments"):
+                    if same_login((c.get("user") or {}).get("login"), owner):
+                        out.append((c.get("created_at") or "", c.get("body") or ""))
     return out
 
 
@@ -758,7 +884,40 @@ def last_request_actor(agent, it):
             if n.get("system") and phrase in body and mentions_login(body.split(phrase, 1)[1], login):
                 actor = (n.get("author") or {}).get("username") or ""
         return actor
+    if agent.get("gitProvider") == "gitea":
+        # The timeline's assignees/review_request entries name the target in
+        # "assignee" and who did it in "user"; removed_assignee marks a
+        # removal (un-assignment, withdrawn review request).
+        actor = ""
+        for e in gt_list(agent, f"/repos/{repo}/issues/{num}/timeline"):
+            if e.get("type") != ("review_request" if review else "assignees") or e.get("removed_assignee"):
+                continue
+            if ((e.get("assignee") or {}).get("login") or "").lower() == login:
+                actor = (e.get("user") or {}).get("login") or ""
+        return actor
     return ""
+
+
+def gitea_reviewed_after_request(agent, it):
+    """True when the agent's latest review on the PR is newer than the latest
+    review request for it. Gitea keeps a reviewer in requested_reviewers after
+    they reviewed (GitHub drops them there), so without this every new head
+    SHA would look like a fresh review request."""
+    repo, num = it["_repo"], item_number(it)
+    login = normalize_login(agent.get("gitLogin"))
+    reviewed = ""
+    for r in gt_list(agent, f"/repos/{repo}/pulls/{num}/reviews"):
+        if r.get("state") in GITEA_SUBMITTED_REVIEWS and same_login((r.get("user") or {}).get("login"), login):
+            reviewed = max(reviewed, r.get("submitted_at") or "")
+    if not reviewed:
+        return False
+    requested = ""
+    for e in gt_list(agent, f"/repos/{repo}/issues/{num}/timeline"):
+        if e.get("type") == "review_request" and not e.get("removed_assignee") \
+                and same_login((e.get("assignee") or {}).get("login"), login):
+            requested = max(requested, e.get("created_at") or "")
+    # Both times come from the same server, in the same format.
+    return bool(requested) and reviewed > requested
 
 
 def owner_requested(agent, it, since=""):
@@ -815,6 +974,9 @@ def post_comment(agent, source, body):
     elif provider == "gitlab":
         proj = urllib.parse.quote(repo, safe="")
         gl_req(agent, "POST", f"/api/v4/projects/{proj}/{kind}/{num}/notes", {"body": body})
+    elif provider == "gitea":
+        # Issues and PRs share the issues endpoint in Gitea.
+        gt_req(agent, "POST", f"/repos/{repo}/issues/{num}/comments", {"body": body})
 
 
 # A review's last line gives its verdict; the worker strips it and submits the
@@ -868,6 +1030,18 @@ def post_review(agent, source, answer):
         if event == "APPROVE":
             gl_req(agent, "POST", f"/api/v4/projects/{proj}/{kind}/{num}/approve", {})
         return event
+    if provider == "gitea":
+        # Gitea's review events are APPROVED / REQUEST_CHANGES / COMMENT.
+        event = {"APPROVE": "APPROVED"}.get(event, event)
+        url = f"/repos/{repo}/pulls/{num}/reviews"
+        try:
+            gt_req(agent, "POST", url, {"body": body, "event": event})
+        except RuntimeError:
+            if event == "COMMENT":
+                raise
+            event = "COMMENT"
+            gt_req(agent, "POST", url, {"body": body, "event": event})
+        return event
     raise ValueError(f"unknown provider in {source!r}")
 
 
@@ -883,7 +1057,15 @@ STATUSES = ("ready", "in-progress", "needs-review", "question", "on-hold", "bloc
 STATUS_PREFIX = "status:"
 STATUS_RE = re.compile(r"^[\s*_`>-]*status\s*:\s*[*_`]*\s*(needs[ -]review|question|on[ -]hold|blocked)\b[^\n]*$",
                        re.IGNORECASE | re.MULTILINE)
-PR_LINK_RE = re.compile(r"/(pull|merge_requests)/\d+")
+# A pull request's web page: /pull/ (GitHub), /pulls/ (Gitea),
+# /merge_requests/ (GitLab). The whole URL is matched so that API URLs
+# (GitHub's /repos/o/r/pulls/3, any /api/ path) don't count as links.
+PR_LINK_RE = re.compile(r"\S*/(pull|pulls|merge_requests)/\d+")
+
+
+def links_pr(text):
+    return any("/api/" not in m.group(0) and "api.github" not in m.group(0)
+               for m in PR_LINK_RE.finditer(text or ""))
 
 
 def label_status(name):
@@ -903,7 +1085,7 @@ def split_status(answer):
         m = found[-1]
         status = m.group(1).lower().replace(" ", "-")
         return (answer[:m.start()] + answer[m.end():]).strip(), status
-    return answer.strip(), "needs-review" if PR_LINK_RE.search(answer) else "question"
+    return answer.strip(), "needs-review" if links_pr(answer) else "question"
 
 
 def repo_status_labels(agent, repo):
@@ -911,6 +1093,8 @@ def repo_status_labels(agent, repo):
     no ready label."""
     if agent.get("gitProvider") == "github":
         names = [lb.get("name") or "" for lb in gh_list(agent, f"{gh_base(agent)}/repos/{repo}/labels")]
+    elif agent.get("gitProvider") == "gitea":
+        names = [lb.get("name") or "" for lb in gt_list(agent, f"/repos/{repo}/labels")]
     else:
         proj = urllib.parse.quote(repo, safe="")
         names = [lb.get("name") or "" for lb in gl_list(agent, f"/api/v4/projects/{proj}/labels")]
@@ -940,6 +1124,17 @@ def set_status(agent, source, status):
             gh_req(agent, "POST", base, {"labels": [want]})
         for n in drop:
             gh_req(agent, "DELETE", f"{base}/{urllib.parse.quote(n, safe='')}")
+    elif provider == "gitea":
+        # Gitea takes label names on add but ids on remove.
+        base = f"/repos/{repo}/issues/{num}/labels"
+        if not has:
+            gt_req(agent, "POST", base, {"labels": [want]})
+        for lb in labels:
+            if not isinstance(lb, dict):
+                continue
+            name = lb.get("name") or ""
+            if label_status(name) and name.lower() != want.lower():
+                gt_req(agent, "DELETE", f"{base}/{lb.get('id')}")
     else:
         proj = urllib.parse.quote(repo, safe="")
         gl_req(agent, "PUT", f"/api/v4/projects/{proj}/{kind}/{num}",
@@ -1093,6 +1288,16 @@ def check_git_items(mgr, agent, state, state_path, now):
                 mgr.emit("log", f"ignoring {ref}: {why}")
             continue
         ignored.pop(ref, None)
+        if trigger == "review_requests" and agent.get("gitProvider") == "gitea":
+            try:
+                already = gitea_reviewed_after_request(agent, it)
+            except Exception as e:
+                mgr.emit("error", f"could not check the agent's reviews on {ref}: {e}")
+                already = False
+            if already:
+                # Not marked handled, so a later review request (a timeline
+                # entry newer than the agent's review) is still picked up.
+                continue
         handled.add(ref)
         try:
             kind = TRIGGER_KIND[trigger]
@@ -1231,6 +1436,9 @@ def update_mirror(provider, repo, url, num=0):
 def clone_url(agent, repo):
     if agent.get("gitProvider") == "gitlab":
         base = (agent.get("gitBaseURL") or "https://gitlab.com").rstrip("/")
+    elif agent.get("gitProvider") == "gitea":
+        # Gitea can be hosted under a subpath, so keep the whole base URL.
+        base = (agent.get("gitBaseURL") or "").rstrip("/")
     else:
         u = urllib.parse.urlparse(agent.get("gitBaseURL") or "https://github.com")
         base = f"{u.scheme}://{u.netloc}"
@@ -1247,9 +1455,14 @@ def issue_branch(agent, num, title):
 
 
 def fetch_item(agent, repo, kind, num):
-    if agent.get("gitProvider") == "github":
+    provider = agent.get("gitProvider")
+    if provider == "github":
         path = "pulls" if kind == "pull_requests" else "issues"
         return gh_req(agent, "GET", f"{gh_base(agent)}/repos/{repo}/{path}/{num}") or {}
+    if provider == "gitea":
+        # Gitea's API is GitHub-shaped here: /pulls for PRs, /issues otherwise.
+        path = "pulls" if kind == "pull_requests" else "issues"
+        return gt_req(agent, "GET", f"/repos/{repo}/{path}/{num}") or {}
     proj = urllib.parse.quote(repo, safe="")
     return gl_req(agent, "GET", f"/api/v4/projects/{proj}/{kind}/{num}") or {}
 
@@ -1285,24 +1498,28 @@ CI_MAX_LISTED = 30
 CI_PAGE_SIZE = 100
 CI_MAX_PAGES = 10  # 1000 checks; more than that is reported as incomplete
 
-# GitHub check-run conclusions / commit-status states, and GitLab job and
-# pipeline statuses, grouped the way a reviewer reads them.
-_CI_FAILED = {"failure", "timed_out", "action_required", "startup_failure", "error", "failed", "canceled", "cancelled"}
+# GitHub check-run conclusions / commit-status states, GitLab job and
+# pipeline statuses, and Gitea commit statuses (which also have "warning",
+# counted as failed like Gitea's own combined state does), grouped the way a
+# reviewer reads them.
+_CI_FAILED = {"failure", "timed_out", "action_required", "startup_failure", "error", "failed", "canceled", "cancelled", "warning"}
 _CI_PASSED = {"success", "neutral", "skipped", "passed"}
 
 
-def _ci_pages(fetch, key):
+def _ci_pages(fetch, key, page_size=CI_PAGE_SIZE):
     """Every item of a paged CI listing: fetch(page) returns a page (a list,
     or a dict holding the list under key). Totals must cover all pages: a
     failure on page 2 must not read as "all passed". Returns (items,
-    complete); complete is False when CI_MAX_PAGES full pages were read."""
+    complete); complete is False when CI_MAX_PAGES full pages were read.
+    page_size is the provider's page cap; None when unknown (then only
+    total_count or an empty page ends the listing)."""
     items = []
     for page in range(1, CI_MAX_PAGES + 1):
         got = fetch(page) or ([] if key is None else {})
         batch = (got if key is None else got.get(key)) or []
         items.extend(batch)
         total = None if key is None else got.get("total_count")
-        if len(batch) < CI_PAGE_SIZE or (total is not None and len(items) >= total):
+        if not batch or (page_size and len(batch) < page_size) or (total is not None and len(items) >= total):
             return items, True
     return items, False
 
@@ -1315,7 +1532,7 @@ def ci_results(agent, provider, repo, item):
     on review tasks, so on a private repository it cannot see CI at all, and
     an engine that can't run the repo's full checks locally (missing
     toolchains) otherwise has nothing to go on."""
-    if provider == "github":
+    if provider in ("github", "gitea"):
         sha = (item.get("head") or {}).get("sha") or ""
     else:
         sha = item.get("sha") or ""
@@ -1338,6 +1555,19 @@ def ci_results(agent, provider, repo, item):
                 checks.append((st.get("context") or "?", st.get("state") or "unknown",
                                (st.get("description") or "").strip()))
             complete = done_runs and done_st
+        elif provider == "gitea":
+            # Gitea Actions report through commit statuses: the combined
+            # status endpoint, whose entries carry "status" (not "state").
+            # It pages at the server's cap and carries total_count.
+            size = gt_page_size(agent)
+            limit = f"limit={size}&" if size else ""
+            statuses, done = _ci_pages(lambda page: gt_req(
+                agent, "GET", f"/repos/{repo}/commits/{sha}/status?{limit}page={page}"), "statuses",
+                page_size=size)
+            for st in statuses:
+                checks.append((st.get("context") or "?", st.get("status") or "unknown",
+                               (st.get("description") or "").strip()))
+            complete = done
         else:
             pipe = item.get("head_pipeline") or {}
             if pipe.get("id"):
@@ -1393,6 +1623,15 @@ def open_pr_for_branch(agent, repo, branch):
         q = urllib.parse.urlencode({"head": f"{owner}:{branch}", "state": "open"})
         prs = gh_req(agent, "GET", f"{gh_base(agent)}/repos/{repo}/pulls?{q}") or []
         return prs[0].get("html_url", "") if prs else ""
+    if agent.get("gitProvider") == "gitea":
+        # Gitea's pulls list has no head filter: match client-side, and only
+        # PRs of this repo (not forks) count.
+        for p in gt_list(agent, f"/repos/{repo}/pulls?state=open"):
+            head = p.get("head") or {}
+            head_repo = (head.get("repo") or {}).get("full_name") or ""
+            if head.get("ref") == branch and head_repo.lower() == repo.lower():
+                return p.get("html_url", "")
+        return ""
     proj = urllib.parse.quote(repo, safe="")
     q = urllib.parse.urlencode({"source_branch": branch, "state": "opened"})
     mrs = gl_req(agent, "GET", f"/api/v4/projects/{proj}/merge_requests?{q}") or []
@@ -1465,6 +1704,12 @@ CLI_PR_LINE = ("open one with the `gh` CLI (GitHub: `gh pr create --repo {repo} 
                "--base {base} --title ... --body ...`, the body ending with `Closes #{num}`; "
                "GitLab: `glab mr create --source-branch {branch} --target-branch {base} "
                "--title ... --description ...`) — there is no create_pr tool here")
+# Gitea has no gh/glab in the image: the official gt CLI opens the PR, with
+# GITEA_INSTANCE_URL (the base URL) and GITEA_TOKEN from the environment
+# (set next to GH_TOKEN/GITLAB_TOKEN on tasks that may push).
+CLI_PR_LINE_GITEA = ("open one with the `gt` CLI (`gt pr create --no-input --head {branch} "
+                     "--base {base} --title ... --body ...`, the body ending with `Closes #{num}`; "
+                     "it prints the new pull request's URL) — there is no create_pr tool here")
 
 PLAYBOOKS = {
     "review_requests": """\
@@ -1608,12 +1853,16 @@ def prepare_task(agent, t):
         git(repo_dir, "-c", f"user.name={login}", "-c", f"user.email={email}",
             "stash", "push", "-u", "-m", f"doppio: leftovers before task {t['id']}")
     fast_forward_default(repo_dir, base)
-    # A CLI engine has no create_pr tool: its playbook opens the PR with gh/glab.
+    # A CLI engine has no create_pr tool: its playbook opens the PR with
+    # gh/glab, or with gt on Gitea.
     cli = (agent.get("engine") or "doppio") != "doppio"
-    pr_line = CLI_PR_LINE if cli else ("open one with create_pr (repo {repo}, head `{branch}`, base "
-                                       "`{base}`) whose body explains the change and ends with `Closes #{num}`")
+    if cli:
+        pr_line = CLI_PR_LINE_GITEA if provider == "gitea" else CLI_PR_LINE
+    else:
+        pr_line = ("open one with create_pr (repo {repo}, head `{branch}`, base "
+                   "`{base}`) whose body explains the change and ends with `Closes #{num}`")
     vars_ = {"repo": repo, "repo_dir": repo_dir, "base": base, "num": num, "branch": "", "existing": "",
-             "fork": "", "pr_line": pr_line}  # its own {branch} etc. are filled in below
+             "fork": "", "pr_line": pr_line}  # {branch} etc. are filled in below
     if trigger == "review_requests" or (trigger == "mentions" and kind != "issues"):
         item = fetch_item(agent, repo, kind, num)
         vars_["base"] = (item.get("base") or {}).get("ref") or item.get("target_branch") or base
@@ -1710,7 +1959,7 @@ TOOL_DEFS = {
     },
     "create_pr": {
         "name": "create_pr",
-        "description": "Open a pull request (GitHub) or merge request (GitLab)",
+        "description": "Open a pull request (GitHub/Gitea) or merge request (GitLab)",
         "parameters": {
             "type": "object",
             "properties": {
@@ -1802,8 +2051,14 @@ def setup_git(agent):
         if agent.get("gitProvider") == "github":
             entries.append(f"https://x-access-token:{tok}@github.com")
         elif agent.get("gitProvider") == "gitlab":
-            host = urllib.parse.urlparse(agent.get("gitBaseURL") or "https://gitlab.com").netloc
-            entries.append(f"https://oauth2:{tok}@{host}")
+            # The credential store matches on the scheme, so take it from
+            # the base URL (a self-hosted http:// server works too).
+            u = urllib.parse.urlparse(agent.get("gitBaseURL") or "https://gitlab.com")
+            entries.append(f"{u.scheme or 'https'}://oauth2:{tok}@{u.netloc}")
+        elif agent.get("gitProvider") == "gitea":
+            # Gitea takes the token as the password; same scheme rule.
+            u = urllib.parse.urlparse(agent.get("gitBaseURL") or "")
+            entries.append(f"{u.scheme or 'https'}://{login}:{tok}@{u.netloc}")
         if entries:
             with open(cred, "w") as f:
                 f.write("\n".join(entries) + "\n")
@@ -1903,6 +2158,11 @@ def execute_tool(run, name, args):
         title, body = args.get("title", ""), args.get("body", "")
         if agent.get("gitProvider") == "github":
             out = gh_req(agent, "POST", f"{gh_base(agent)}/repos/{repo}/pulls",
+                         {"title": title, "head": head, "base": base, "body": body})
+            return f"PR created: {out.get('html_url', out)}"
+        if agent.get("gitProvider") == "gitea":
+            # Same request and answer shape as GitHub's.
+            out = gt_req(agent, "POST", f"/repos/{repo}/pulls",
                          {"title": title, "head": head, "base": base, "body": body})
             return f"PR created: {out.get('html_url', out)}"
         proj = urllib.parse.quote(repo, safe="")
@@ -2025,8 +2285,14 @@ def build_engine_home(run):
     if can_push(run.task) and agent.get("gitToken"):
         tok = agent["gitToken"]
         if agent.get("gitProvider") == "gitlab":
-            host = urllib.parse.urlparse(agent.get("gitBaseURL") or "https://gitlab.com").netloc
-            entry = f"https://oauth2:{tok}@{host}"
+            # The credential store matches on the scheme, so take it from
+            # the base URL (a self-hosted http:// server works too).
+            u = urllib.parse.urlparse(agent.get("gitBaseURL") or "https://gitlab.com")
+            entry = f"{u.scheme or 'https'}://oauth2:{tok}@{u.netloc}"
+        elif agent.get("gitProvider") == "gitea":
+            # Gitea takes the token as the password; same scheme rule.
+            u = urllib.parse.urlparse(agent.get("gitBaseURL") or "")
+            entry = f"{u.scheme or 'https'}://{login}:{tok}@{u.netloc}"
         else:
             entry = f"https://x-access-token:{tok}@github.com"
         p = os.path.join(home, ".git-credentials")
@@ -2379,7 +2645,7 @@ def vibe_env(run):
     """The environment for the vibe process, on top of engine_env (per-task
     HOME, no agent secrets, git token only when the task may push): the
     account's key where Vibe looks for it in turn, and the git credentials
-    for gh/glab on tasks that may push. Vibe keeps its own home (~/.vibe),
+    for gh/glab/gt on tasks that may push. Vibe keeps its own home (~/.vibe),
     outside the repository."""
     env = engine_env(run)
     if run.skill_dir:
@@ -2409,6 +2675,11 @@ def vibe_env(run):
     if can_push(run.task) and run.agent.get("gitToken"):
         env["GH_TOKEN"] = run.agent["gitToken"]
         env["GITLAB_TOKEN"] = run.agent["gitToken"]
+        env["GITEA_TOKEN"] = run.agent["gitToken"]
+        # gt (Gitea's CLI) takes the instance and the token from the
+        # environment, like gh/glab with GH_TOKEN/GITLAB_TOKEN.
+        env["GITEA_INSTANCE_URL"] = (run.agent.get("gitBaseURL") or "").rstrip("/")
+        env["GITEA_CLI_NO_UPDATE_NOTIFIER"] = "1"
     return env
 
 
@@ -2696,7 +2967,7 @@ def qwen_env(run, base, token):
     """The environment for the qwen process, on top of engine_env (per-task
     HOME, the CA bundle for this Node CLI via NODE_EXTRA_CA_CERTS - Node
     ignores SSL_CERT_FILE -, no agent secrets, the git token only when the
-    task may push): the git hosts' tokens, for the gh/glab the playbooks
+    task may push): the git hosts' tokens, for the gh/glab/gt the playbooks
     open pull/merge requests with on tasks that may push, qwen's endpoint
     URL and key where it reads them with --auth-type openai (env, not argv:
     the key must not sit on the command line), and its usage statistics off
@@ -2705,6 +2976,11 @@ def qwen_env(run, base, token):
     if can_push(run.task) and run.agent.get("gitToken"):
         env["GH_TOKEN"] = run.agent["gitToken"]
         env["GITLAB_TOKEN"] = run.agent["gitToken"]
+        env["GITEA_TOKEN"] = run.agent["gitToken"]
+        # gt (Gitea's CLI) takes the instance and the token from the
+        # environment, like gh/glab with GH_TOKEN/GITLAB_TOKEN.
+        env["GITEA_INSTANCE_URL"] = (run.agent.get("gitBaseURL") or "").rstrip("/")
+        env["GITEA_CLI_NO_UPDATE_NOTIFIER"] = "1"
     env["OPENAI_BASE_URL"] = base
     if token:
         env["OPENAI_API_KEY"] = token
@@ -2919,7 +3195,7 @@ CODEX_LIMIT_RE = re.compile(r"usage limit|usage_limit_reached|rate limit|quota|\
 def codex_env(run):
     """The environment for the codex process, on top of engine_env (per-task
     HOME, no agent secrets, the git token only when the task may push): the
-    git hosts' tokens for the gh/glab the playbooks open pull/merge requests
+    git hosts' tokens for the gh/glab/gt the playbooks open pull/merge requests
     with (tasks that may push only), and, without a ChatGPT login, the
     agent's own API key in CODEX_API_KEY (env, never argv). Codex reads the
     CA bundle from SSL_CERT_FILE, which engine_env passes on."""
@@ -2927,6 +3203,11 @@ def codex_env(run):
     if can_push(run.task) and run.agent.get("gitToken"):
         env["GH_TOKEN"] = run.agent["gitToken"]
         env["GITLAB_TOKEN"] = run.agent["gitToken"]
+        env["GITEA_TOKEN"] = run.agent["gitToken"]
+        # gt (Gitea's CLI) takes the instance and the token from the
+        # environment, like gh/glab with GH_TOKEN/GITLAB_TOKEN.
+        env["GITEA_INSTANCE_URL"] = (run.agent.get("gitBaseURL") or "").rstrip("/")
+        env["GITEA_CLI_NO_UPDATE_NOTIFIER"] = "1"
     if not run.agent.get("codexAuth"):
         key = run.agent.get("apiToken") or run.agent.get("accountToken") or ""
         if key:

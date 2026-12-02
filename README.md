@@ -19,8 +19,8 @@ today it handles around 20% of them.
 Doppio is a web portal to create, deploy, track and manage those agents. Each
 agent gets a name, a persona, a standing task, a model (OpenAI / Anthropic /
 Mistral or any custom `provider/model` + token), email addresses, and its own
-GitHub/GitLab account (login + token + repos to watch). One click deploys it as
-a Docker container; the worker polls GitHub/GitLab for the work its owner
+GitHub/GitLab/Gitea account (login + token + repos to watch). One click deploys it as
+a Docker container; the worker polls GitHub/GitLab/Gitea for the work its owner
 hands it (review requests, mentions, assigned issues and PRs), does it through
 its model (with a tool loop: shell, file edits, opening PRs), and streams
 everything live to the portal.
@@ -53,8 +53,8 @@ from the portal).
 
 ## What agents respond to
 
-For the GitHub settings and how agents pick up work, step by step, see
-[docs/github.md](docs/github.md).
+For the git provider settings and how agents pick up work, step by step, see
+[docs/github.md](docs/github.md) (GitHub, GitLab and Gitea).
 
 Each agent has an **owner** (a git login) and a set of **triggers**. It only
 acts when the owner asks: the owner must have assigned it, requested its
@@ -63,7 +63,7 @@ ignored and logged in the agent's event stream.
 
 | Trigger | What the agent does |
 | --- | --- |
-| Review requests | Checks out the PR, reviews it against the repo's guidance and submits a GitHub review: approve, request changes or comment, from the verdict line the agent ends with (on GitLab, a note plus an approval). Only the text after the agent's `REVIEW:` line is posted. Never pushes. |
+| Review requests | Checks out the PR, reviews it against the repo's guidance and submits a GitHub review: approve, request changes or comment, from the verdict line the agent ends with (on GitLab, a note plus an approval; on Gitea, a review with the matching event). Only the text after the agent's `REVIEW:` line is posted. Never pushes. |
 | Mentions | Answers in a comment. Never changes code. |
 | Assigned issues | Works on a `<login>/<number>-<slug>` branch, implements and tests the change, pushes and opens a PR with `Closes #<number>`, then comments with the link. If the issue is blocked or unclear, it asks instead. |
 | Assigned PRs | Checks out the PR's branch, addresses the owner's review comments and pushes. |
@@ -112,6 +112,17 @@ one per trigger, each with the model that suits the job.
 Saving a running agent's settings restarts its container so they take effect.
 If the agent is busy (a task, or a git check), the restart waits until it's
 done and the agent page shows "Restart pending" meanwhile.
+
+### Gitea
+
+Gitea works like GitHub, but the agent's **git base URL is required**: the
+server's URL, e.g. `https://gitea.example.com` (there is no public default
+server; an `http://` URL works too, and the git credentials follow its
+scheme). Reviews are posted with Gitea's events (`APPROVED` / `REQUEST_CHANGES`
+/ `COMMENT`), CI results come from the head commit's combined status, and CLI
+engines open PRs with `gt` (Gitea's CLI, in the image) using the task's
+`GITEA_TOKEN` and `GITEA_INSTANCE_URL` (the base URL). The details are in the
+[Gitea section of docs/github.md](docs/github.md#gitea).
 
 ## Accounts
 
@@ -177,8 +188,8 @@ local LLM behind such an API, and **Codex CLI** (`codex exec --json
 --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --ephemeral
 -C <repo> -m <model> -o <file> -`, prompt on stdin), logged in with a ChatGPT
 account. Claude Code is listed in the agent form and will become selectable
-when it's added; the agent image already ships it, with `gh` and `glab` to
-open pull/merge requests. Whatever the engine, the worker handles the git side: triggers,
+when it's added; the agent image already ships it, with `gh`, `glab` and `gt`
+(Gitea's CLI) to open pull/merge requests. Whatever the engine, the worker handles the git side: triggers,
 workspace, guidance and posting the answer.
 
 The Doppio loop calls the model's tools with the provider's built-in tool
@@ -195,7 +206,7 @@ picks up from there. Vibe's own sandbox and approval prompts stay off
 worker streams Vibe's output to the portal (assistant text, tool calls and
 results), takes its final message as the task's answer, and reads Vibe's
 `export.json` (`--output-dir`) for the outcome and the token usage shown on
-the task. Pull/merge requests are opened with `gh` / `glab` — the playbooks
+the task. Pull/merge requests are opened with `gh` / `glab` / `gt` — the playbooks
 say so for CLI engines.
 
 Vibe has its own names for the models a Mistral subscription covers
@@ -357,7 +368,7 @@ their own, at pinned versions (build args at the top of the file):
 | Tool | Purpose |
 | --- | --- |
 | `claude`, `codex`, `vibe`, `qwen` | The coding CLIs, for the CLI engines. |
-| `gh`, `glab` | Opening pull/merge requests; CLI engines don't have Doppio's `create_pr` tool. |
+| `gh`, `glab`, `gt` | Opening pull/merge requests; CLI engines don't have Doppio's `create_pr` tool. |
 | `go` | Running `go test ./...` on a checkout (the version `go.mod` builds with). |
 | `make`, `gcc` | A repo's `make check`/`make test`; cgo, which `go test -race` needs. |
 | `uv` | A Python checkout's `uv sync` and `uv run ...` (ruff, mypy, pytest at the versions the project pins). Its cache, like Go's and npm's, lives in the agent's workspace. |
@@ -373,7 +384,7 @@ worker and the agents' shell use.
 
 The build is multi-stage: every download happens in a build stage (codex,
 gh/glab, Go, npm, pip), so the caches and the leftovers never reach the final
-image, which is **2.67 GB** on disk. It is dominated by the CLIs themselves
+image, which is **3.15 GB** on disk. It is dominated by the CLIs themselves
 (Claude Code ~340 MB, codex ~320 MB, Mistral Vibe ~400 MB, Qwen Code
 ~120 MB) and the Go toolchain (~250 MB). CI prints the real size
 (`docker image ls doppio-agent:ci`) on every build.

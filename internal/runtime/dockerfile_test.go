@@ -22,7 +22,7 @@ func TestAgentImageShipsTools(t *testing.T) {
 	f := strings.ReplaceAll(string(data), "\\\n", " ")
 	for _, arg := range []string{
 		"CLAUDE_CODE_VERSION", "QWEN_CODE_VERSION", "CODEX_VERSION", "VIBE_VERSION",
-		"GH_VERSION", "GLAB_VERSION", "GO_VERSION",
+		"GH_VERSION", "GLAB_VERSION", "GT_VERSION", "GO_VERSION",
 	} {
 		if !regexp.MustCompile(`(?m)^ARG ` + arg + `=\d`).MatchString(f) {
 			t.Errorf("%s is not pinned as a build arg in deploy/Dockerfile.agent", arg)

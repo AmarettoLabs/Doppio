@@ -1,6 +1,6 @@
 # Agents on GitHub
 
-How an agent finds work on GitHub, what it does with it, and the settings that control it. GitLab works the same way; the differences are noted at the end.
+How an agent finds work on GitHub, what it does with it, and the settings that control it. GitLab and Gitea work the same way; the differences are noted at the end.
 
 ## Settings
 
@@ -8,9 +8,9 @@ These are in the agent form, under **Git**.
 
 | Setting | What it does |
 | --- | --- |
-| Provider | `GitHub`, `GitLab` or none. With none, the agent only answers portal messages. |
+| Provider | `GitHub`, `GitLab`, `Gitea` or none. With none, the agent only answers portal messages. |
 | Agent's git login | The agent's own account. This is the account it gets assigned to and pushes as. |
-| Git base URL | Leave empty for github.com. For GitHub Enterprise, give the server URL (`/api/v3` is added). |
+| Git base URL | Leave empty for github.com. For GitHub Enterprise, give the server URL (`/api/v3` is added). For GitLab, the server URL. For Gitea, required: the server URL (`/api/v1` is added) — there is no public default server. |
 | Access token | The token of the agent's account. Use a fine-grained token limited to the watched repos, with read/write on contents, issues and pull requests (see [SECURITY.md](../SECURITY.md)). |
 | Repositories to watch | `owner/repo`, comma-separated. The agent only looks at these. |
 | Owner login | The only account whose requests the agent acts on. Required. |
@@ -80,3 +80,14 @@ The same settings apply, with these differences:
 - PRs are merge requests;
 - a review is a note, plus an approval when the verdict is approve;
 - mentions are found through project search.
+
+## Gitea
+
+The same settings apply, with these differences:
+- the base URL is required and is the Gitea server (`/api/v1` is added); it may include a subpath (`https://example.com/gitea`);
+- the token is sent as `Authorization: token <token>`, and used as the git password (`<scheme>://<login>:<token>@<host>` for clone and push — the scheme comes from the base URL, so an `http://` server works, port included);
+- assignments and mentions are found by listing the repo's open issues (`assigned_by` / `mentioned_by`); review requests and assigned PRs by matching `requested_reviewers` / `assignees` on the repo's open PRs;
+- a review is posted with the event `APPROVED`, `REQUEST_CHANGES` or `COMMENT`; when Gitea refuses the event (for example on the agent's own PR), it falls back to `COMMENT`;
+- PR URLs are `/{owner}/{repo}/pulls/{n}`;
+- CI results come from the head commit's combined status (`/commits/{sha}/status`); a `warning` status counts as failed;
+- CLI engines open the PR with `gt` (the official Gitea CLI, in the image; there is no `gh`/`glab` for Gitea), using the task's `GITEA_TOKEN` and `GITEA_INSTANCE_URL` (the base URL); `gt pr create --no-input --head <branch> --base <base> --title ... --body ...` opens it and prints its URL.

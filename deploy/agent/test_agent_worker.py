@@ -2573,11 +2573,14 @@ class FakeGitea:
     """Answers gt_req from a {path-regex: response} table; records calls."""
 
     def __init__(self, routes):
-        self.routes = routes
+        # The server's page cap is read once per server; tests that don't
+        # route /settings/api get Gitea's default (50), unrecorded.
+        self.routes = {r"/settings/api": {"max_response_items": 50}, **routes}
         self.calls = []
 
     def __call__(self, agent, method, path, body=None):
-        self.calls.append((method, path, body))
+        if path != "/settings/api" or r"/settings/api" in self.explicit:
+            self.calls.append((method, path, body))
         for pat, resp in self.routes.items():
             if re.fullmatch(pat, path):
                 return resp(path) if callable(resp) else resp
@@ -2588,7 +2591,9 @@ class FakeGitea:
 
 class GiteaPatched(unittest.TestCase):
     def use(self, routes):
+        w._gt_page_sizes.clear()
         fake = FakeGitea(routes)
+        fake.explicit = set(routes)
         orig = w.gt_req
         w.gt_req = fake
         self.addCleanup(setattr, w, "gt_req", orig)
@@ -2713,6 +2718,19 @@ class GiteaCheckItemsTest(GiteaPatched):
         self.assertEqual([(t["kind"], t["source"]) for t in mgr.tasks],
                          [("assigned", "gitea:o/r#issues:7@assigned")])
 
+    def test_a_review_request_record_is_not_the_agents_review(self):
+        # Gitea lists the request itself in /reviews (state REQUEST_REVIEW,
+        # user = the requested reviewer): that is not a review.
+        req = {"type": "review_request", "assignee": {"login": "bot"}, "user": {"login": "boss"},
+               "created_at": "2026-11-05T09:00:00Z"}
+        record = {"id": 3, "user": {"login": "bot"}, "state": "REQUEST_REVIEW", "body": "",
+                  "submitted_at": "2026-11-05T10:00:00Z"}
+        self.use({
+            r"/repos/o/r/pulls/8/reviews\?.*": gt_pages(record),
+            r"/repos/o/r/issues/8/timeline.*": gt_pages(req),
+        })
+        self.assertFalse(w.gitea_reviewed_after_request(gitea_agent(), dict(G_PR, _repo=REPO)))
+
     def test_a_review_newer_than_the_latest_request_is_not_repeated(self):
         # Gitea keeps the agent in requested_reviewers after it reviewed, so a
         # new head SHA must not become a new review task on its own.
@@ -2754,7 +2772,12 @@ class GiteaCommentsTest(GiteaPatched):
             r"/repos/o/r/pulls/8/reviews\?.*": gt_pages(
                 {"id": 5, "user": {"login": "boss"}, "state": "REQUEST_CHANGES", "body": "fix x",
                  "submitted_at": "2026-11-05T10:00:00Z"},
-                {"id": 6, "user": {"login": "peer"}, "state": "COMMENT", "body": "", "submitted_at": ""}),
+                {"id": 6, "user": {"login": "peer"}, "state": "COMMENT", "body": "", "submitted_at": ""},
+                # Review requests and drafts are in the list too: not reviews.
+                {"id": 7, "user": {"login": "boss"}, "state": "REQUEST_REVIEW", "body": "",
+                 "submitted_at": "2026-11-05T11:00:00Z"},
+                {"id": 8, "user": {"login": "boss"}, "state": "PENDING", "body": "draft",
+                 "submitted_at": "2026-11-05T11:30:00Z"}),
             r"/repos/o/r/pulls/8/reviews/5/comments.*": gt_pages(
                 {"user": {"login": "peer"}, "body": "on this line", "created_at": "2026-11-05T10:01:00Z",
                  "path": "a.py", "position": 3}),
@@ -2775,6 +2798,39 @@ class GiteaCommentsTest(GiteaPatched):
         self.assertEqual(w.owner_activity(gitea_agent(), self.pr()), [
             ("2026-11-05T09:00:00Z", "hi"),
             ("2026-11-05T10:00:00Z", "fix x"),
+        ])
+
+
+class GiteaPagingTest(GiteaPatched):
+    def test_lists_page_at_the_servers_cap(self):
+        # A server with MAX_RESPONSE_ITEMS=30: a full page of 30 is not the end.
+        pages = {"1": [{"n": i} for i in range(30)], "2": [{"n": i} for i in range(30, 40)]}
+        gt = self.use({
+            r"/settings/api": {"max_response_items": 30},
+            r"/repos/o/r/pulls\?state=open.*": lambda p: pages.get(p.rsplit("page=", 1)[1], []),
+        })
+        self.assertEqual(len(w.gt_list(gitea_agent(), "/repos/o/r/pulls?state=open")), 40)
+        self.assertEqual([c[1] for c in gt.calls], [
+            "/settings/api",
+            "/repos/o/r/pulls?state=open&limit=30&page=1",
+            "/repos/o/r/pulls?state=open&limit=30&page=2",
+        ])
+        w.gt_list(gitea_agent(), "/repos/o/r/pulls?state=open")
+        self.assertEqual([c[1] for c in gt.calls].count("/settings/api"), 1)  # read once per server
+
+    def test_unknown_cap_pages_until_an_empty_page(self):
+        def settings(path):
+            raise RuntimeError("HTTP 404")
+        pages = {"1": [{"n": 1}, {"n": 2}], "2": [{"n": 3}]}
+        gt = self.use({
+            r"/settings/api": settings,
+            r"/repos/o/r/pulls\?state=open.*": lambda p: pages.get(p.rsplit("page=", 1)[1], []),
+        })
+        self.assertEqual(len(w.gt_list(gitea_agent(), "/repos/o/r/pulls?state=open")), 3)
+        self.assertEqual([c[1] for c in gt.calls if "pulls" in c[1]], [
+            "/repos/o/r/pulls?state=open&page=1",
+            "/repos/o/r/pulls?state=open&page=2",
+            "/repos/o/r/pulls?state=open&page=3",
         ])
 
 
@@ -2841,6 +2897,18 @@ class GiteaCiTest(GiteaPatched):
         self.assertIn("- ci/lint: warning (2 warnings)", text)
         self.assertEqual(gt.calls, [("GET", "/repos/o/r/commits/" + "d" * 40 + "/status?limit=50&page=1", None)])
 
+    def test_statuses_page_at_the_servers_cap(self):
+        pages = {
+            "1": {"total_count": 31, "statuses": [{"context": f"s{i:02d}", "status": "success"} for i in range(30)]},
+            "2": {"total_count": 31, "statuses": [{"context": "s-late", "status": "failure"}]},
+        }
+        gt = self.use({r"/settings/api": {"max_response_items": 30},
+                       r"/repos/o/r/commits/d+/status.*": lambda p: pages.get(p.rsplit("page=", 1)[1],
+                                                                               {"total_count": 31, "statuses": []})})
+        text = w.ci_results(gitea_agent(), "gitea", "o/r", {"head": {"sha": "d" * 40}})
+        self.assertIn("31 checks, 1 failed, 30 passed", text)
+        self.assertIn("limit=30&page=2", gt.calls[-1][1])
+
     def test_statuses_are_paged_by_total_count_at_50(self):
         pages = {
             "1": {"total_count": 51, "statuses": [{"context": f"s{i:02d}", "status": "success"} for i in range(50)]},
@@ -2889,6 +2957,10 @@ class GiteaMiscTest(GiteaPatched):
     def test_pr_link_re_matches_gitea_pull_urls(self):
         self.assertEqual(w.split_status("Opened " + GITEA + "/o/r/pulls/9")[1], "needs-review")
         self.assertEqual(w.split_status("Nothing to link.")[1], "question")
+        # API URLs are not links to a pull request.
+        for url in ("https://api.github.com/repos/o/r/pulls/3", GITEA + "/api/v1/repos/o/r/pulls/3",
+                    "https://gitlab.com/api/v4/projects/1/merge_requests/3"):
+            self.assertEqual(w.split_status("See " + url + ". Which one?")[1], "question", url)
 
     def test_root_credential_store_uses_login_and_token_as_password(self):
         with tempfile.TemporaryDirectory() as home:

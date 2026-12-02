@@ -711,6 +711,8 @@ def recent_comments(agent, it, n=10):
                 out.append((c.get("created_at") or "", (c.get("user") or {}).get("login", "?"), c.get("body") or ""))
             if it.get("_kind") == "pull_requests":
                 for r in gt_list(agent, f"{base}/pulls/{num}/reviews"):
+                    if r.get("state") not in GITEA_SUBMITTED_REVIEWS:
+                        continue
                     if r.get("body") or r.get("state") in ("APPROVED", "REQUEST_CHANGES"):
                         out.append((r.get("submitted_at") or "", (r.get("user") or {}).get("login", "?"),
                                     f"[review: {r.get('state', '').lower()}] {r.get('body') or ''}"))
@@ -750,17 +752,43 @@ def gl_list(agent, path, max_pages=10):
     return out
 
 
+_gt_page_sizes = {}  # gt_base -> the server's page cap
+
+
+def gt_page_size(agent):
+    """The Gitea server's page cap ([api] MAX_RESPONSE_ITEMS, 50 by default).
+    A page shorter than the cap ends a list, so assuming 50 on a server that
+    caps lower would silently cut every list after its first page. Read once
+    per server; None (page until a page comes back empty) when unknown."""
+    base = gt_base(agent)
+    if base not in _gt_page_sizes:
+        try:
+            n = int((gt_req(agent, "GET", "/settings/api") or {}).get("max_response_items") or 0)
+        except Exception as e:
+            log("gitea api settings unavailable, paging until an empty page:", e)
+            return None  # not cached: retried on the next list
+        _gt_page_sizes[base] = n if n > 0 else None
+    return _gt_page_sizes[base]
+
+
 def gt_list(agent, path, max_pages=10):
-    """GET a paginated Gitea list endpoint, up to max_pages. Gitea caps a
-    page at 50 items, so a page shorter than 50 ends the list."""
+    """GET a paginated Gitea list endpoint, up to max_pages. A page shorter
+    than the server's page cap ends the list."""
     out = []
     sep = "&" if "?" in path else "?"
+    size = gt_page_size(agent)
     for page in range(1, max_pages + 1):
-        batch = gt_req(agent, "GET", f"{path}{sep}limit=50&page={page}") or []
+        limit = f"limit={size}&" if size else ""
+        batch = gt_req(agent, "GET", f"{path}{sep}{limit}page={page}") or []
         out += batch
-        if len(batch) < 50:
+        if not batch or (size and len(batch) < size):
             break
     return out
+
+
+# Gitea's review list also holds review requests (REQUEST_REVIEW) and
+# drafts (PENDING); only these states are reviews someone submitted.
+GITEA_SUBMITTED_REVIEWS = ("APPROVED", "REQUEST_CHANGES", "COMMENT")
 
 
 def item_number(it):
@@ -812,6 +840,8 @@ def _fetch_owner_activity(agent, it):
                 out.append((c.get("created_at") or "", c.get("body") or ""))
         if it.get("_kind") == "pull_requests":
             for r in gt_list(agent, f"{base}/pulls/{num}/reviews"):
+                if r.get("state") not in GITEA_SUBMITTED_REVIEWS:
+                    continue
                 if same_login((r.get("user") or {}).get("login"), owner) and r.get("submitted_at"):
                     out.append((r["submitted_at"], r.get("body") or ""))
                 for c in gt_list(agent, f"{base}/pulls/{num}/reviews/{r.get('id')}/comments"):
@@ -877,7 +907,7 @@ def gitea_reviewed_after_request(agent, it):
     login = normalize_login(agent.get("gitLogin"))
     reviewed = ""
     for r in gt_list(agent, f"/repos/{repo}/pulls/{num}/reviews"):
-        if same_login((r.get("user") or {}).get("login"), login):
+        if r.get("state") in GITEA_SUBMITTED_REVIEWS and same_login((r.get("user") or {}).get("login"), login):
             reviewed = max(reviewed, r.get("submitted_at") or "")
     if not reviewed:
         return False
@@ -1027,7 +1057,15 @@ STATUSES = ("ready", "in-progress", "needs-review", "question", "on-hold", "bloc
 STATUS_PREFIX = "status:"
 STATUS_RE = re.compile(r"^[\s*_`>-]*status\s*:\s*[*_`]*\s*(needs[ -]review|question|on[ -]hold|blocked)\b[^\n]*$",
                        re.IGNORECASE | re.MULTILINE)
-PR_LINK_RE = re.compile(r"/(pull|pulls|merge_requests)/\d+")
+# A pull request's web page: /pull/ (GitHub), /pulls/ (Gitea),
+# /merge_requests/ (GitLab). The whole URL is matched so that API URLs
+# (GitHub's /repos/o/r/pulls/3, any /api/ path) don't count as links.
+PR_LINK_RE = re.compile(r"\S*/(pull|pulls|merge_requests)/\d+")
+
+
+def links_pr(text):
+    return any("/api/" not in m.group(0) and "api.github" not in m.group(0)
+               for m in PR_LINK_RE.finditer(text or ""))
 
 
 def label_status(name):
@@ -1047,7 +1085,7 @@ def split_status(answer):
         m = found[-1]
         status = m.group(1).lower().replace(" ", "-")
         return (answer[:m.start()] + answer[m.end():]).strip(), status
-    return answer.strip(), "needs-review" if PR_LINK_RE.search(answer) else "question"
+    return answer.strip(), "needs-review" if links_pr(answer) else "question"
 
 
 def repo_status_labels(agent, repo):
@@ -1473,14 +1511,15 @@ def _ci_pages(fetch, key, page_size=CI_PAGE_SIZE):
     or a dict holding the list under key). Totals must cover all pages: a
     failure on page 2 must not read as "all passed". Returns (items,
     complete); complete is False when CI_MAX_PAGES full pages were read.
-    page_size is the provider's page cap (Gitea caps at 50, not 100)."""
+    page_size is the provider's page cap; None when unknown (then only
+    total_count or an empty page ends the listing)."""
     items = []
     for page in range(1, CI_MAX_PAGES + 1):
         got = fetch(page) or ([] if key is None else {})
         batch = (got if key is None else got.get(key)) or []
         items.extend(batch)
         total = None if key is None else got.get("total_count")
-        if len(batch) < page_size or (total is not None and len(items) >= total):
+        if not batch or (page_size and len(batch) < page_size) or (total is not None and len(items) >= total):
             return items, True
     return items, False
 
@@ -1519,10 +1558,12 @@ def ci_results(agent, provider, repo, item):
         elif provider == "gitea":
             # Gitea Actions report through commit statuses: the combined
             # status endpoint, whose entries carry "status" (not "state").
-            # It pages at 50 max, so page by total_count / 50.
+            # It pages at the server's cap and carries total_count.
+            size = gt_page_size(agent)
+            limit = f"limit={size}&" if size else ""
             statuses, done = _ci_pages(lambda page: gt_req(
-                agent, "GET", f"/repos/{repo}/commits/{sha}/status?limit=50&page={page}"), "statuses",
-                page_size=50)
+                agent, "GET", f"/repos/{repo}/commits/{sha}/status?{limit}page={page}"), "statuses",
+                page_size=size)
             for st in statuses:
                 checks.append((st.get("context") or "?", st.get("status") or "unknown",
                                (st.get("description") or "").strip()))
@@ -1821,7 +1862,7 @@ def prepare_task(agent, t):
         pr_line = ("open one with create_pr (repo {repo}, head `{branch}`, base "
                    "`{base}`) whose body explains the change and ends with `Closes #{num}`")
     vars_ = {"repo": repo, "repo_dir": repo_dir, "base": base, "num": num, "branch": "", "existing": "",
-             "fork": "", "pr_line": pr_line, "git_base_url": (agent.get("gitBaseURL") or "").rstrip("/")}  # {branch} etc. are filled in below
+             "fork": "", "pr_line": pr_line}  # {branch} etc. are filled in below
     if trigger == "review_requests" or (trigger == "mentions" and kind != "issues"):
         item = fetch_item(agent, repo, kind, num)
         vars_["base"] = (item.get("base") or {}).get("ref") or item.get("target_branch") or base

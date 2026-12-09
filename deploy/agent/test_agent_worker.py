@@ -1869,7 +1869,7 @@ class PrepareTaskTest(Patched):
         self.use({r"/repos/o/r/issues/7": {"title": "Add CI"}, r"/repos/o/r/pulls\?.*": []})
         t = {"id": "t1", "kind": "assigned", "source": "github:o/r#issues:7@assigned"}
         text = w.prepare_task(agent(), t)
-        self.assertEqual(t["_session"], "write-github-o-r-branch-bot/7-add-ci")
+        self.assertEqual(t["_session"], "write-github-o/r-branch-bot/7-add-ci")
         # A resumed session gets the playbook and the workspace, not the guidance again.
         self.assertTrue(text.startswith(t["_resume_context"]))
         self.assertIn("Your job: implement this issue", t["_resume_context"])
@@ -1877,7 +1877,7 @@ class PrepareTaskTest(Patched):
         self.use({r"/repos/o/r/pulls/8": {"base": {"ref": "main"}, "head": {"ref": "fix"}}})
         t = {"id": "t2", "kind": "review", "source": "github:o/r#pull_requests:8@abc"}
         w.prepare_task(agent(), t)
-        self.assertEqual(t["_session"], "read-github-o-r-pr8")
+        self.assertEqual(t["_session"], "read-github-o/r-pr8")
 
     def test_codex_is_not_sent_the_agents_md_it_loads_itself(self):
         self.use({r"/repos/o/r/issues/7": {"title": "Add CI"}, r"/repos/o/r/pulls\?.*": []})
@@ -3145,14 +3145,14 @@ class SessionTest(unittest.TestCase):
         a = agent()
         issue = w.session_name(a, self.task("a"), "bot/7-add-ci")
         pr = w.session_name(a, self.task("b", "github:o/r#pull_requests:9@t"), "bot/7-add-ci")
-        self.assertEqual(issue, "write-github-o-r-branch-bot/7-add-ci")
+        self.assertEqual(issue, "write-github-o/r-branch-bot/7-add-ci")
         self.assertEqual(pr, issue)  # the issue and the PR opened from its branch share one
         fork = w.session_name(a, self.task("c", "github:o/r#pull_requests:9@t"), "main", fork=True)
-        self.assertEqual(fork, "write-github-o-r-pr9")
+        self.assertEqual(fork, "write-github-o/r-pr9")
         # Read-only tasks never share a session with work that had a token.
         review = w.session_name(a, self.task("d", "github:o/r#pull_requests:9@abc", "review"))
         mention = w.session_name(a, self.task("e", "github:o/r#pull_requests:9@t", "mention"))
-        self.assertEqual(review, "read-github-o-r-pr9")
+        self.assertEqual(review, "read-github-o/r-pr9")
         self.assertEqual(mention, review)
         self.assertNotEqual(w.session_slot(issue), w.session_slot(review))
 
@@ -3180,9 +3180,9 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(second["stdin"], w.RESUME_NOTE + "\n\nPLAYBOOK\n\nINPUT t2")
         self.assertEqual(list(second["sessions"].values()), ['{"prompt": "sys persona\\n\\nPLAYBOOK\\n\\nGUIDANCE\\n\\nINPUT t1"}\n'])
         # Stored outside the engine's reach, with both turns in it.
-        entry = w.load_sessions()["write-github-o-r-branch-bot/7-add-ci"]
+        entry = w.load_sessions()["write-github-o/r-branch-bot/7-add-ci"]
         self.assertEqual((entry["engine"], entry["id"]), ("codex", "th1"))
-        with open(os.path.join(w.session_slot("write-github-o-r-branch-bot/7-add-ci"), entry["files"][0])) as f:
+        with open(os.path.join(w.session_slot("write-github-o/r-branch-bot/7-add-ci"), entry["files"][0])) as f:
             self.assertEqual(len(f.readlines()), 2)
         self.assertEqual(os.stat(w.SESSION_DIR).st_mode & 0o777, 0o700)
 
@@ -3197,7 +3197,7 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(review["sessions"], {})
         self.assertTrue(review["stdin"].startswith("sys\n\n"))
         self.assertIn("--ephemeral", chat["argv"])  # a chat keeps no session
-        self.assertEqual(sorted(w.load_sessions()), ["read-github-o-r-pr9", "write-github-o-r-branch-bot/7-add-ci"])
+        self.assertEqual(sorted(w.load_sessions()), ["read-github-o/r-pr9", "write-github-o/r-branch-bot/7-add-ci"])
 
     def test_a_broken_resume_drops_the_session(self):
         self.codex()
@@ -3218,13 +3218,14 @@ class SessionTest(unittest.TestCase):
         w.run_task(RunTaskMgr(), a, "sys", self.task("t1"))
         self.codex(codex_failed("You’ve hit your usage limit."), 1)
         self.assertEqual(w.run_task(RunTaskMgr(), a, "sys", self.task("t2")), "limit")
-        self.assertIn("write-github-o-r-branch-bot/7-add-ci", w.load_sessions())
+        self.assertIn("write-github-o/r-branch-bot/7-add-ci", w.load_sessions())
 
     def test_another_engine_starts_afresh(self):
         self.codex()
         w.run_task(RunTaskMgr(), agent(engine="codex", codexAuth="{}"), "sys", self.task("t1"))
-        self.assertIsNone(w.session_lookup("vibe", "write-github-o-r-branch-bot/7-add-ci"))
-        self.assertIsNotNone(w.session_lookup("codex", "write-github-o-r-branch-bot/7-add-ci"))
+        self.assertIsNone(w.session_lookup("vibe", "write-github-o/r-branch-bot/7-add-ci"))
+        self.assertIsNotNone(w.session_lookup("codex", "write-github-o/r-branch-bot/7-add-ci",
+                                             w.session_setup("codex", "sys", True)))
 
     def test_prune(self):
         self.codex()
@@ -3233,11 +3234,11 @@ class SessionTest(unittest.TestCase):
         w.run_task(RunTaskMgr(), a, "sys", self.task("t2", "github:o/r#pull_requests:9@abc", "review"))
         os.makedirs(os.path.join(w.SESSION_DIR, "stray"))
         index = w.load_sessions()
-        index["read-github-o-r-pr9"]["used"] = time.time() - (w.SESSION_KEEP_DAYS + 1) * 86400
+        index["read-github-o/r-pr9"]["used"] = time.time() - (w.SESSION_KEEP_DAYS + 1) * 86400
         w.save_sessions(index)
-        self.assertEqual(w.prune_sessions(), ["read-github-o-r-pr9"])
+        self.assertEqual(w.prune_sessions(), ["read-github-o/r-pr9"])
         self.assertEqual(sorted(os.listdir(w.SESSION_DIR)),
-                         sorted(["index.json", os.path.basename(w.session_slot("write-github-o-r-branch-bot/7-add-ci"))]))
+                         sorted(["index.json", os.path.basename(w.session_slot("write-github-o/r-branch-bot/7-add-ci"))]))
 
     def test_engine_files_are_copied_without_following_links(self):
         src = os.path.join(self.tmp, "src")
@@ -3260,7 +3261,7 @@ class SessionTest(unittest.TestCase):
         self.codex()
         a = agent(engine="codex", codexAuth="{}")
         w.run_task(RunTaskMgr(), a, "sys", self.task("t1"))
-        name = "write-github-o-r-branch-bot/7-add-ci"
+        name = "write-github-o/r-branch-bot/7-add-ci"
         # The engine's own store: an index naming a slot that links elsewhere.
         secret = os.path.join(self.tmp, "secret")
         os.makedirs(secret)
@@ -3282,6 +3283,73 @@ class SessionTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             w.session_restore(run, os.path.join(self.tmp, "home"))
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "home", "x")))
+
+    def test_prune_and_forget_never_go_through_a_swapped_store(self):
+        victim = os.path.join(self.tmp, "victim")
+        os.makedirs(os.path.join(victim, "keep-dir"))
+        with open(os.path.join(victim, "keep"), "w") as f:
+            f.write("root's")
+        name = "read-github-o/r-pr9"
+        os.makedirs(os.path.join(victim, os.path.basename(w.session_slot(name))))
+        for call in (w.prune_sessions, lambda: w.forget_session(name)):
+            if os.path.lexists(w.SESSION_DIR):
+                w.remove_path(w.SESSION_DIR)
+            os.symlink(victim, w.SESSION_DIR)
+            call()
+            self.assertFalse(os.path.islink(w.SESSION_DIR))
+            self.assertEqual(sorted(os.listdir(victim)),
+                             sorted(["keep", "keep-dir", os.path.basename(w.session_slot(name))]))
+
+    def test_restore_refuses_links_the_engine_planted_in_its_home(self):
+        a = agent(engine="vibe", accountToken="k", model="mistral-large")
+        self.vibe("s1")
+        self.assertEqual(w.run_task(RunTaskMgr(), a, "sys", self.task("t1")), "done")
+        name = "write-github-o/r-branch-bot/7-add-ci"
+        victim = os.path.join(self.tmp, "victim")
+        os.makedirs(victim)
+        shutil.rmtree(os.path.join(w.VIBE_STATE, "logs"))
+        os.symlink(victim, os.path.join(w.VIBE_STATE, "logs"))
+        fv = self.vibe("s1")
+        before = len(fv.recorded())
+        self.assertEqual(w.run_task(RunTaskMgr(), a, "sys", self.task("t2")), "error")
+        self.assertEqual(os.listdir(victim), [])  # nothing written through the link
+        self.assertEqual(len(fv.recorded()), before)  # vibe never ran
+        self.assertNotIn(name, w.load_sessions())  # the next attempt starts afresh
+
+    def test_a_failed_restore_leaves_nothing_behind(self):
+        a = agent(engine="vibe", accountToken="k", model="mistral-large")
+        name = "write-github-o/r-branch-bot/7-add-ci"
+        slot = w.session_slot(name)
+        os.makedirs(os.path.join(slot, "logs", "a"))
+        with open(os.path.join(slot, "logs", "a", "j"), "w") as f:
+            f.write("turn")
+        os.makedirs(os.path.join(slot, "b"))
+        os.makedirs(w.VIBE_STATE)
+        os.symlink(self.tmp, os.path.join(w.VIBE_STATE, "b"))  # the second file's parent
+        run = w.TaskRun(RunTaskMgr(), a, "sys", self.task("t1"), "p", WS_DIR)
+        run.session_name, run.session = name, {"id": "s1", "files": ["logs/a", "b/c"]}
+        with self.assertRaises(ValueError):
+            w.session_restore(run, w.VIBE_STATE)
+        self.assertFalse(os.path.lexists(os.path.join(w.VIBE_STATE, "logs", "a")))
+
+    def test_a_session_resumes_only_into_the_same_setup(self):
+        self.codex()
+        a = agent(engine="codex", codexAuth="{}")
+        w.run_task(RunTaskMgr(), a, "sys", self.task("t1"))
+        # New persona or standing task: a fresh session.
+        w.run_task(RunTaskMgr(), a, "sys v2", self.task("t2"))
+        self.assertNotIn("resume", self.codex_calls()[-1]["argv"])
+        w.run_task(RunTaskMgr(), a, "sys v2", self.task("t3"))
+        self.assertIn("resume", self.codex_calls()[-1]["argv"])
+        # A mention went without the guidance: a review does not resume it.
+        self.assertNotEqual(w.session_setup("codex", "s", False), w.session_setup("codex", "s", True))
+
+    def test_names_keep_the_repository_path(self):
+        a = agent()
+        one = w.session_name(a, self.task("a", "github:a-b/c#pull_requests:1@t", "review"))
+        two = w.session_name(a, self.task("b", "github:a/b-c#pull_requests:1@t", "review"))
+        self.assertNotEqual(one, two)
+        self.assertNotEqual(w.session_slot(one), w.session_slot(two))
 
     def vibe(self, sid):
         """A fake vibe that journals session sid (in Vibe's home, like the
@@ -3322,8 +3390,8 @@ class SessionTest(unittest.TestCase):
         with open(os.path.join(self.tmp, "vibe-seen.jsonl")) as f:
             seen = [json.loads(l) for l in f]
         self.assertEqual(seen, [[], ["s1"]])  # restored for the resume only
-        entry = w.load_sessions()["write-github-o-r-branch-bot/7-add-ci"]
-        with open(os.path.join(w.session_slot("write-github-o-r-branch-bot/7-add-ci"), entry["files"][0],
+        entry = w.load_sessions()["write-github-o/r-branch-bot/7-add-ci"]
+        with open(os.path.join(w.session_slot("write-github-o/r-branch-bot/7-add-ci"), entry["files"][0],
                                "journal.jsonl")) as f:
             self.assertEqual(f.read(), "turn\nturn\n")
         self.assertFalse(os.path.exists(os.path.join(w.VIBE_STATE, "logs", "session", "unified", "s1")))

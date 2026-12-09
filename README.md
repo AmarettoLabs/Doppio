@@ -204,11 +204,15 @@ the work: `write-<provider>-<owner>-<repo>-branch-<branch>` for tasks that
 may push (an issue and the pull request from its branch share one),
 `read-<provider>-<owner>-<repo>-pr<N>` or `…-issue<N>` for reviews and
 mentions. Read-only tasks hold no git token, so they never resume a session
-that had one.
+that had one. A session resumes only for the same setup: after a change to
+the agent's persona or standing task, or for a review after a mention
+(mentions are not sent the repository guidance), the task starts afresh.
 
 Between tasks the sessions live in the workspace's `.engine-sessions`,
 which only the worker (root) reads: a task gets its own session restored
-into its engine home and it is moved back afterwards. A session no task used
+into its engine home and it is moved back afterwards. The worker refuses
+links anywhere on those paths, and kills every process of the engine user
+when a task ends, so nothing the engine leaves behind can redirect it. A session no task used
 for 14 days is deleted, and so is one whose resumed run broke (the retry
 starts afresh). Both engines summarize the conversation once it reaches
 100k tokens, because every request resends the whole context. The Doppio

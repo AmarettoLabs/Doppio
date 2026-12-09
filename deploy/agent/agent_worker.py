@@ -1929,6 +1929,7 @@ def prepare_task(agent, t):
     # workspace and the CI results, not the guidance it already has.
     t["_session"] = session_name(agent, t, vars_["branch"], fork=bool(vars_["fork"]))
     t["_resume_context"] = "\n\n".join(parts)
+    t["_guidance"] = trigger != "mentions"
     if trigger != "mentions":
         parts.append(repo_guidance(repo_dir, CODEX_PRELOADED if engine == "codex" else ()))
     return "\n\n".join(parts)
@@ -2341,9 +2342,39 @@ def build_engine_home(run):
     return home
 
 
+def kill_engine_processes():
+    """Kill every process of the engine user. An engine could leave one
+    running past its task (a background job, a daemon): it would see the
+    next task's work and token, and could swap a directory the worker has
+    just checked (see engine_path). The worker runs one task at a time, so
+    between tasks the engine user has nothing to keep."""
+    import signal
+    ids = engine_uid_gid()
+    if ids is None:
+        return
+    for _ in range(5):  # a process may fork while the others are killed
+        found = False
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                with open(f"/proc/{pid}/status") as f:
+                    uids = next((l.split()[1:] for l in f if l.startswith("Uid:")), [])
+                if str(ids[0]) in uids:
+                    found = True
+                    os.kill(int(pid), signal.SIGKILL)
+            except (OSError, ValueError):
+                pass
+        if not found:
+            return
+        time.sleep(0.2)
+
+
 def cleanup_engine_home(run):
     """Remove the task's engine home, credentials included: a later task (a
-    review, say) must not find an earlier task's token there."""
+    review, say) must not find an earlier task's token there. The engine
+    user's processes go first."""
+    kill_engine_processes()
     home = getattr(run, "_home", None)
     if home:
         shutil.rmtree(home, ignore_errors=True)
@@ -2395,8 +2426,8 @@ def session_name(agent, t, branch="", fork=False):
     noun = "issue" if kind == "issues" else "pr"
     if can_push(t):
         where = f"branch-{branch}" if branch and not fork else f"{noun}{num}"
-        return f"write-{provider}-{repo.replace('/', '-')}-{where}"
-    return f"read-{provider}-{repo.replace('/', '-')}-{noun}{num}"
+        return f"write-{provider}-{repo}-{where}"
+    return f"read-{provider}-{repo}-{noun}{num}"
 
 
 def session_slot(name):
@@ -2470,12 +2501,25 @@ def copy_engine_files(src, dst):
         raise ValueError(f"{src} is not a file or directory")
 
 
-def session_lookup(engine, name):
+def session_setup(engine, system, guidance):
+    """What a session was started with: the engine, the agent's persona and
+    standing task, and whether the repository guidance was sent (mentions
+    go without it). A session resumes only into the same setup: a review
+    after a mention on the same PR, or a task after the agent's settings
+    changed, starts afresh instead of missing what it was never told."""
+    import hashlib
+    text = f"{engine}\n{'guidance' if guidance else 'no guidance'}\n{system or ''}"
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+def session_lookup(engine, name, setup=""):
     """The stored session for name, when there is one for this engine and
-    all its files are still there; else None."""
+    setup and all its files are still there; else None."""
     session_dir_ok()
     entry = load_sessions().get(name)
     if not isinstance(entry, dict) or entry.get("engine") != engine or not entry.get("id"):
+        return None
+    if entry.get("setup", "") != setup:
         return None
     slot = session_slot(name)
     files = entry.get("files") or []
@@ -2484,22 +2528,70 @@ def session_lookup(engine, name):
     return entry
 
 
+def engine_path(root, rel, make=False):
+    """root/rel, after checking that root and every directory between it and
+    rel's last component are real directories, not links: the engine user
+    owns them (Vibe's home is kept between tasks) and could have planted a
+    link that would send root's reads, writes and deletes elsewhere. make
+    creates the missing ones, owned by the engine user. Raises ValueError.
+    No engine process outlives its task (kill_engine_processes), so nothing
+    can swap a checked directory before the worker is done with it."""
+    if not safe_rel(rel):
+        raise ValueError(f"bad session path {rel!r}")
+    if make and not os.path.lexists(root):
+        os.makedirs(root)
+        chown_to_engine(root, recursive=False)
+    if os.path.islink(root) or not os.path.isdir(root):
+        raise ValueError(f"{root} is not a directory")
+    parts = [x for x in rel.split("/") if x not in ("", ".")]
+    d = root
+    for part in parts[:-1]:
+        d = os.path.join(d, part)
+        if os.path.islink(d):
+            raise ValueError(f"{d} is a link")
+        if not os.path.lexists(d):
+            if not make:
+                raise ValueError(f"{d} is missing")
+            os.mkdir(d)
+            # The engine writes into it as the session goes on.
+            chown_to_engine(d, recursive=False)
+        elif not os.path.isdir(d):
+            raise ValueError(f"{d} is not a directory")
+    return os.path.join(d, parts[-1])
+
+
+def remove_path(p):
+    """Remove p without following it (a link goes, not what it points to)."""
+    if os.path.isdir(p) and not os.path.islink(p):
+        shutil.rmtree(p)
+    elif os.path.lexists(p):
+        os.remove(p)
+
+
 def session_restore(run, root):
     """Copy the task's stored session into root (the engine's own session
-    location), owned by the engine user. Returns the engine's session id."""
+    location), owned by the engine user. Returns the engine's session id.
+    On failure, whatever was copied goes again."""
     entry, slot = run.session, session_slot(run.session_name)
-    for rel in entry["files"]:
-        dst = os.path.join(root, rel)
-        if not inside(os.path.join(slot, rel), SESSION_DIR):
-            raise ValueError(f"session file {rel!r} is not in the session store")
-        copy_engine_files(os.path.join(slot, rel), dst)
-        chown_to_engine(dst)
-        # The directories copy_engine_files created on the way are the
-        # engine's too: it writes into them as the session goes on.
-        d = os.path.dirname(dst)
-        while len(d) > len(root):
-            chown_to_engine(d, recursive=False)
-            d = os.path.dirname(d)
+    session_dir_ok()
+    done = []
+    try:
+        for rel in entry["files"]:
+            src = os.path.join(slot, rel)
+            if not safe_rel(rel) or not inside(src, SESSION_DIR):
+                raise ValueError(f"session file {rel!r} is not in the session store")
+            dst = engine_path(root, rel, make=True)
+            remove_path(dst)  # never copy onto (through) what the engine left there
+            done.append(dst)
+            copy_engine_files(src, dst)
+            chown_to_engine(dst)
+    except BaseException:
+        for dst in done:
+            try:
+                remove_path(dst)
+            except OSError:
+                pass
+        raise
     return entry["id"]
 
 
@@ -2514,9 +2606,7 @@ def session_store(run, engine, session_id, root, files):
     shutil.rmtree(tmp, ignore_errors=True)
     try:
         for rel in files:
-            if not safe_rel(rel) or not inside(os.path.join(root, rel), root):
-                raise ValueError(f"bad session path {rel!r}")
-            copy_engine_files(os.path.join(root, rel), os.path.join(tmp, rel))
+            copy_engine_files(engine_path(root, rel), os.path.join(tmp, rel))
     except (OSError, ValueError) as e:
         shutil.rmtree(tmp, ignore_errors=True)
         run.emit("log", f"could not keep the {engine} session: {e}")
@@ -2524,21 +2614,22 @@ def session_store(run, engine, session_id, root, files):
         return
     finally:
         for rel in files:
-            p = os.path.join(root, rel)
-            if os.path.isdir(p) and not os.path.islink(p):
-                shutil.rmtree(p, ignore_errors=True)
-            elif os.path.lexists(p):
-                os.remove(p)
+            try:
+                remove_path(engine_path(root, rel))
+            except (OSError, ValueError):
+                pass
     shutil.rmtree(slot, ignore_errors=True)
     os.rename(tmp, slot)
     index = load_sessions()
-    index[name] = {"engine": engine, "id": session_id, "files": list(files), "used": time.time()}
+    index[name] = {"engine": engine, "id": session_id, "files": list(files),
+                   "setup": getattr(run, "session_setup", ""), "used": time.time()}
     save_sessions(index)
     run.emit("log", f"kept the {engine} session as {name}")
 
 
 def forget_session(name):
     """Delete a session and its files."""
+    session_dir_ok()
     index = load_sessions()
     if index.pop(name, None) is not None:
         save_sessions(index)
@@ -2548,8 +2639,7 @@ def forget_session(name):
 def prune_sessions(now=None):
     """Delete the sessions no task used for SESSION_KEEP_DAYS, and any slot
     the index no longer knows. Returns the names deleted."""
-    if not os.path.isdir(SESSION_DIR):
-        return []
+    session_dir_ok()
     now = now or time.time()
     index = load_sessions()
     old = [n for n, e in index.items()
@@ -2561,11 +2651,7 @@ def prune_sessions(now=None):
     keep = {os.path.basename(session_slot(n)) for n in index}
     for entry in os.listdir(SESSION_DIR):
         if entry != "index.json" and entry not in keep:
-            p = os.path.join(SESSION_DIR, entry)
-            if os.path.isdir(p) and not os.path.islink(p):
-                shutil.rmtree(p, ignore_errors=True)
-            else:
-                os.remove(p)
+            remove_path(os.path.join(SESSION_DIR, entry))
     return old
 
 
@@ -2639,6 +2725,7 @@ class TaskRun:
         # session_name), and the stored one it resumes, if any.
         self.session_name = None
         self.session = None
+        self.session_setup = ""
         self.skill_files = {}
         self.skill_dir = None
 
@@ -3111,17 +3198,18 @@ def vibe_engine(run):
         persist_vibe_home()
     except OSError as e:
         run.emit("log", f"could not keep Vibe's home in the workspace: {e}")
-    resume_id = session_restore(run, VIBE_STATE) if run.session else None
-    with open(prompt_file, "w") as f:
-        # The persona and standing task go in the prompt, not in
-        # --system-prompt-file: that flag replaces Vibe's own instructions.
-        # A resumed session has them already.
-        f.write(run.prompt if resume_id else (run.system or "").strip() + "\n\n" + run.prompt)
-    # The engine reads the prompt but does not get the run dir itself: only
-    # the export dirs are handed over (non-recursively, see the attempts).
-    os.chmod(prompt_file, 0o644)
-    model = vibe_model_alias(run.agent)
+    resume_id = None
     try:
+        resume_id = session_restore(run, VIBE_STATE) if run.session else None
+        with open(prompt_file, "w") as f:
+            # The persona and standing task go in the prompt, not in
+            # --system-prompt-file: that flag replaces Vibe's own instructions.
+            # A resumed session has them already.
+            f.write(run.prompt if resume_id else (run.system or "").strip() + "\n\n" + run.prompt)
+        # The engine reads the prompt but does not get the run dir itself: only
+        # the export dirs are handed over (non-recursively, see the attempts).
+        os.chmod(prompt_file, 0o644)
+        model = vibe_model_alias(run.agent)
         return vibe_run_attempts(run, run_dir, prompt_file, model, resume_id)
     finally:
         vibe_keep_session(run, resume_id)
@@ -3148,9 +3236,10 @@ def vibe_keep_session(run, resume_id):
     # Not kept (the run broke) or already moved: nothing of it may stay.
     left = (run.session or {}).get("files", []) + vibe_session_files(sid)
     for rel in left:
-        p = os.path.join(VIBE_STATE, rel)
-        if safe_rel(rel) and os.path.isdir(p) and not os.path.islink(p):
-            shutil.rmtree(p, ignore_errors=True)
+        try:
+            remove_path(engine_path(VIBE_STATE, rel))
+        except (OSError, ValueError):
+            pass
 
 
 def vibe_run_attempts(run, run_dir, prompt_file, model, resume_id):
@@ -3847,7 +3936,7 @@ def run_task(mgr, agent, system, t):
         mgr.finish(tid, "failed", error=msg)
         return "failed"
     prompt = t["input"]
-    session = None
+    session, setup = None, ""
     if t.get("source") and task_trigger(t):
         why = item_closed(agent, t)
         if why:
@@ -3859,9 +3948,10 @@ def run_task(mgr, agent, system, t):
             mgr.finish(tid, "failed", error=f"workspace preparation failed: {e}")
             return "error"
         if engine_name in SESSION_ENGINES and t.get("_session"):
+            setup = session_setup(engine_name, system, t.get("_guidance", True))
             try:
                 prune_sessions()
-                session = session_lookup(engine_name, t["_session"])
+                session = session_lookup(engine_name, t["_session"], setup)
             except OSError as e:
                 mgr.emit("log", f"could not read the stored sessions: {e}", task_id=tid)
             if session:
@@ -3878,6 +3968,7 @@ def run_task(mgr, agent, system, t):
     run = TaskRun(mgr, agent, system, t, prompt, task_workdir(t, agent))
     if engine_name in SESSION_ENGINES:
         run.session_name, run.session = t.get("_session"), session
+        run.session_setup = setup if t.get("_session") else ""
     # A CLI engine logs in with the shared account, not with the agent's own
     # API token: without one it cannot authenticate at all. Engines that are
     # not built in (the tests register their own) are exempt.
@@ -4006,6 +4097,7 @@ def main():
     via = f"{agent['provider']}/{agent['model']}" + ("" if engine == "doppio" else f" via {engine}")
     log("worker starting:", agent["name"], f"({via})")
     mgr.emit("status", f"worker started: {agent['name']} ({via})")
+    kill_engine_processes()  # none from before a restart may touch the store
     try:
         gone = prune_sessions()
         if gone:

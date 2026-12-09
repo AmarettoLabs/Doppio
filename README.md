@@ -200,19 +200,27 @@ feedback on the pull request it opened, so the persona, the repository
 guidance and what it already read are not sent again: the resumed session
 gets only the playbook, the workspace, the CI results and the new comments
 (`codex exec resume <id>`, `vibe --resume <id>`). Sessions are named after
-the work: `write-<provider>-<owner>-<repo>-branch-<branch>` for tasks that
+the work: `write:<provider>:<owner>/<repo>:branch:<branch>` for tasks that
 may push (an issue and the pull request from its branch share one),
-`read-<provider>-<owner>-<repo>-pr<N>` or `…-issue<N>` for reviews and
+`read:<provider>:<owner>/<repo>:pr<N>` or `…:issue<N>` for reviews and
 mentions. Read-only tasks hold no git token, so they never resume a session
 that had one. A session resumes only for the same setup: after a change to
-the agent's persona or standing task, or for a review after a mention
-(mentions are not sent the repository guidance), the task starts afresh.
+the agent's persona or standing task, its skills or the repository's
+guidance files (AGENTS.md, CONTRIBUTING.md…), its model or account, or for
+a review after a mention (mentions are not sent the guidance), the task
+starts afresh. The guidance is recorded as the run left it, so the agent's
+own edits to it on its branch keep the session.
 
 Between tasks the sessions live in the workspace's `.engine-sessions`,
 which only the worker (root) reads: a task gets its own session restored
 into its engine home and it is moved back afterwards. The worker refuses
 links anywhere on those paths, and kills every process of the engine user
-when a task ends, so nothing the engine leaves behind can redirect it. A session no task used
+(and checks they are gone) before it touches the sessions, so nothing the
+engine leaves running can redirect it. The workspace itself is root's and
+sticky (mode 1777): the engine can create files there but cannot rename or
+remove root's, the store included. A session holds at most 10,000 files and
+256 MiB, all of them the engine user's, and every Vibe journal leaves Vibe's
+shared home after each run. A session no task used
 for 14 days is deleted, and so is one whose resumed run broke (the retry
 starts afresh). Both engines summarize the conversation once it reaches
 100k tokens, because every request resends the whole context. The Doppio

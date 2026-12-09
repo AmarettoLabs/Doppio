@@ -1665,27 +1665,70 @@ def fast_forward_default(repo_dir, base):
         git(repo_dir, "update-ref", f"refs/heads/{base}", f"origin/{base}", check=False)
 
 
+GUIDANCE_READ_BYTES = 1 << 20
+
+
+def read_repo_file(repo_dir, rel, limit=GUIDANCE_READ_BYTES):
+    """The first limit bytes of a regular file in the checkout, or None. A
+    checkout holds what a pull request (an outsider's, for a review) put
+    there: a link to a root file, a FIFO, /dev/zero. Root follows no link on
+    the way, opens only a regular file and reads a bounded amount."""
+    try:
+        path = engine_path(repo_dir, rel)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except (OSError, ValueError):
+        return None
+    try:
+        import stat
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        return os.read(fd, limit)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def guidance_files(repo_dir):
+    """(the repository's Markdown files, the guidance among them)."""
+    files = [f for f in git(repo_dir, "ls-files", "-z", check=False).split("\0") if f.lower().endswith(".md")]
+    def wanted(f):
+        name = os.path.basename(f).lower()
+        return name in GUIDANCE_NAMES or f.lower() == "readme.md"
+    picked = sorted((f for f in files if wanted(f)), key=lambda f: (f.count("/"), f.lower()))
+    return files, picked
+
+
+def guidance_digest(repo_dir):
+    """A digest of the guidance files' paths and contents as checked out,
+    the ones an engine loads by itself (AGENTS.md for Codex) included: a
+    session that read other guidance does not resume (see session_setup)."""
+    import hashlib
+    h = hashlib.sha256()
+    for f in guidance_files(repo_dir)[1]:
+        content = read_repo_file(repo_dir, f)
+        if content is None:
+            content = b"(unreadable)"
+        h.update(json.dumps(f).encode() + b"\0" + hashlib.sha256(content).digest())
+    return h.hexdigest()
+
+
 def repo_guidance(repo_dir, preloaded=()):
     """The repo's agent/contributor guidance (AGENTS.md, CLAUDE.md,
     CONTRIBUTING.md at any depth, the root README) and the list of its other
     Markdown files. Files in preloaded (paths from the repository root) are
     ones the engine loads into its instructions by itself: only named here,
     so they are not sent twice."""
-    files = [f for f in git(repo_dir, "ls-files", "-z", check=False).split("\0") if f.lower().endswith(".md")]
-    def wanted(f):
-        name = os.path.basename(f).lower()
-        return name in GUIDANCE_NAMES or f.lower() == "readme.md"
-    picked = sorted((f for f in files if wanted(f)), key=lambda f: (f.count("/"), f.lower()))
+    files, picked = guidance_files(repo_dir)
     parts, total = [], 0
     for f in picked:
         if f in preloaded:
             parts.append(f"--- {f} (already in your instructions: do not read it again) ---")
             continue
-        try:
-            with open(os.path.join(repo_dir, f), errors="replace") as fh:
-                text = fh.read()
-        except OSError:
+        raw = read_repo_file(repo_dir, f)
+        if raw is None:
             continue
+        text = raw.decode("utf-8", errors="replace")
         if len(text) > GUIDANCE_FILE_CHARS:
             text = text[:GUIDANCE_FILE_CHARS] + f"\n[... truncated; read the rest with read_file if needed]"
         if total + len(text) > GUIDANCE_TOTAL_CHARS:
@@ -1930,6 +1973,8 @@ def prepare_task(agent, t):
     t["_session"] = session_name(agent, t, vars_["branch"], fork=bool(vars_["fork"]))
     t["_resume_context"] = "\n\n".join(parts)
     t["_guidance"] = trigger != "mentions"
+    t["_guidance_digest"] = guidance_digest(repo_dir)
+    t["_repo_dir"] = repo_dir
     if trigger != "mentions":
         parts.append(repo_guidance(repo_dir, CODEX_PRELOADED if engine == "codex" else ()))
     return "\n\n".join(parts)
@@ -2342,39 +2387,81 @@ def build_engine_home(run):
     return home
 
 
+def workspace_sticky():
+    """Make WS root-owned with mode 1777 (see main). No-op unless the worker
+    drops privileges."""
+    if engine_uid_gid() is None:
+        return
+    st = os.lstat(WS)
+    if st.st_uid != 0 or st.st_gid != 0:
+        os.chown(WS, 0, 0, follow_symlinks=False)
+    os.chmod(WS, 0o1777)
+
+
+def live_pids(uid, proc="/proc"):
+    """The processes of uid that may still run: zombies are gone, unless
+    only their main thread is (the others still run). One that cannot be
+    read counts as live."""
+    alive = []
+    for pid in os.listdir(proc):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(os.path.join(proc, pid, "status")) as f:
+                fields = dict(l.split(":", 1) for l in f if ":" in l)
+        except FileNotFoundError:
+            continue  # gone meanwhile
+        except (OSError, ValueError):
+            alive.append(int(pid))
+            continue
+        if str(uid) not in fields.get("Uid", "").split():
+            continue
+        if fields.get("State", "").split()[:1] == ["Z"] and fields.get("Threads", "").strip() in ("", "1"):
+            continue
+        alive.append(int(pid))
+    return alive
+
+
 def kill_engine_processes():
     """Kill every process of the engine user. An engine could leave one
     running past its task (a background job, a daemon): it would see the
     next task's work and token, and could swap a directory the worker has
     just checked (see engine_path). The worker runs one task at a time, so
-    between tasks the engine user has nothing to keep."""
+    between tasks the engine user has nothing to keep. Returns once none is
+    left (zombies, already dead, aside); raises OSError if one survives."""
     import signal
     ids = engine_uid_gid()
     if ids is None:
         return
-    for _ in range(5):  # a process may fork while the others are killed
-        found = False
-        for pid in os.listdir("/proc"):
-            if not pid.isdigit():
-                continue
+    # kill(-1) as the engine user signals all its processes at once, under
+    # the kernel's task list lock: a fork loop cannot outrun it the way it
+    # could a walk over /proc.
+    killer = engine_argv([sys.executable, "-c", "import os, signal; os.kill(-1, signal.SIGKILL)"])
+    for _ in range(25):
+        try:
+            subprocess.run(killer, capture_output=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        alive = live_pids(ids[0])
+        for pid in alive:
             try:
-                with open(f"/proc/{pid}/status") as f:
-                    uids = next((l.split()[1:] for l in f if l.startswith("Uid:")), [])
-                if str(ids[0]) in uids:
-                    found = True
-                    os.kill(int(pid), signal.SIGKILL)
-            except (OSError, ValueError):
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
                 pass
-        if not found:
+        if not alive:
             return
         time.sleep(0.2)
+    raise OSError(f"engine processes still running: {alive[:5]}")
 
 
 def cleanup_engine_home(run):
     """Remove the task's engine home, credentials included: a later task (a
     review, say) must not find an earlier task's token there. The engine
     user's processes go first."""
-    kill_engine_processes()
+    try:
+        kill_engine_processes()
+    except OSError as e:
+        run.emit("error", f"could not stop the engine's processes: {e}")
     home = getattr(run, "_home", None)
     if home:
         shutil.rmtree(home, ignore_errors=True)
@@ -2421,13 +2508,19 @@ def session_name(agent, t, branch="", fork=False):
     """The name of the session a git task runs in. Work the agent may push
     is keyed by its branch, so an issue and the pull request opened from it
     share one; a pull request from a fork (no branch of ours) by its number.
-    Reviews and mentions are read-only and keyed by the item."""
+    Reviews and mentions are read-only and keyed by the item. The fields are
+    joined with ":", which none of them can hold (git refuses it in branch
+    names, the providers in repository paths), so two different pieces of
+    work never get one name."""
     provider, repo, kind, num = parse_source(t["source"])
     noun = "issue" if kind == "issues" else "pr"
+    for field in (provider, repo, branch):
+        if ":" in field:
+            raise ValueError(f"{field!r} cannot be part of a session name")
     if can_push(t):
-        where = f"branch-{branch}" if branch and not fork else f"{noun}{num}"
-        return f"write-{provider}-{repo}-{where}"
-    return f"read-{provider}-{repo}-{noun}{num}"
+        where = f"branch:{branch}" if branch and not fork else f"{noun}{num}"
+        return f"write:{provider}:{repo}:{where}"
+    return f"read:{provider}:{repo}:{noun}{num}"
 
 
 def session_slot(name):
@@ -2441,7 +2534,10 @@ def session_dir_ok():
     """Make SESSION_DIR a real directory of the worker's own, closed to
     everyone else. The engine user owns the workspace above it and could
     swap it for a link or a directory of its own (holding links to root's
-    files): anything else is thrown away, sessions included."""
+    files): anything else is thrown away, sessions included. Every store
+    operation starts here, so no engine process is left to change a path
+    between the worker's checks and its use of it (see engine_path)."""
+    kill_engine_processes()
     if os.path.islink(SESSION_DIR) or (os.path.lexists(SESSION_DIR) and not os.path.isdir(SESSION_DIR)):
         os.remove(SESSION_DIR)
     elif os.path.isdir(SESSION_DIR) and os.lstat(SESSION_DIR).st_uid != os.geteuid():
@@ -2479,13 +2575,37 @@ def safe_rel(rel):
     return bool(rel) and not os.path.isabs(rel) and ".." not in rel.split("/")
 
 
-def copy_engine_files(src, dst):
+# What one session may hold: the engine writes it, root copies it (twice).
+SESSION_MAX_BYTES = 256 << 20
+SESSION_MAX_FILES = 10000
+
+
+def copy_engine_files(src, dst, engine_owned=True):
     """Copy a file or tree the engine user wrote, never following its links
     and refusing hardlinks (they could be another user's file): links are
-    copied as links. Raises ValueError on anything else odd."""
+    copied as links. With engine_owned, everything in it must be the engine
+    user's (not a root file it moved in). Refuses more than SESSION_MAX_FILES
+    entries or SESSION_MAX_BYTES (sizes as stated: sparse files count in
+    full, as they are copied). Raises ValueError on anything else odd."""
     st = os.lstat(src)
     if os.path.islink(src):
         raise ValueError(f"{src} is a link")
+    ids = engine_uid_gid() if engine_owned else None
+    entries = [src]
+    if os.path.isdir(src):
+        for d, dirs, names in os.walk(src):
+            entries += [os.path.join(d, n) for n in dirs + names]
+            if len(entries) > SESSION_MAX_FILES:
+                raise ValueError(f"{src} holds more than {SESSION_MAX_FILES} files")
+    total = 0
+    for e in entries:
+        est = os.lstat(e)
+        if ids and est.st_uid != ids[0]:
+            raise ValueError(f"{e} is not the engine user's")
+        if est.st_mode & 0o170000 == 0o100000:
+            total += est.st_size
+    if total > SESSION_MAX_BYTES:
+        raise ValueError(f"{src} is larger than {SESSION_MAX_BYTES >> 20} MiB")
 
     def copy_file(s, d):
         if os.lstat(s).st_nlink != 1:
@@ -2501,15 +2621,27 @@ def copy_engine_files(src, dst):
         raise ValueError(f"{src} is not a file or directory")
 
 
-def session_setup(engine, system, guidance):
+def session_setup(engine, system, guidance, digest="", skills="", model=""):
     """What a session was started with: the engine, the agent's persona and
-    standing task, and whether the repository guidance was sent (mentions
-    go without it). A session resumes only into the same setup: a review
-    after a mention on the same PR, or a task after the agent's settings
-    changed, starts afresh instead of missing what it was never told."""
+    standing task, whether the repository guidance was sent (mentions go
+    without it), what that guidance said (digest, see guidance_digest) and
+    the skills it was given. A session resumes only into the same setup: a
+    review after a mention on the same PR, a task after the agent's
+    settings, the guidance or the skills changed, starts afresh instead of
+    following what it was told before. The model and account too: a
+    session's encrypted reasoning does not carry over to another."""
     import hashlib
-    text = f"{engine}\n{'guidance' if guidance else 'no guidance'}\n{system or ''}"
+    text = json.dumps([engine, bool(guidance), digest, skills, model, system or ""])
     return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+def skills_digest(mgr, t):
+    """The names and versions of the skills a task gets (see
+    prepare_skills), for session_setup."""
+    try:
+        return ",".join(sorted(f"{s['name']}@{s['hash']}" for s in matching_skills(mgr.skills(), t)))
+    except Exception:
+        return "unknown"
 
 
 def session_lookup(engine, name, setup=""):
@@ -2583,7 +2715,7 @@ def session_restore(run, root):
             dst = engine_path(root, rel, make=True)
             remove_path(dst)  # never copy onto (through) what the engine left there
             done.append(dst)
-            copy_engine_files(src, dst)
+            copy_engine_files(src, dst, engine_owned=False)  # the store's copy is root's
             chown_to_engine(dst)
     except BaseException:
         for dst in done:
@@ -2601,29 +2733,48 @@ def session_store(run, engine, session_id, root, files):
     later task, which may be some other piece of work, must not find them."""
     name = run.session_name
     slot = session_slot(name)
-    session_dir_ok()
     tmp = slot + ".new"
-    shutil.rmtree(tmp, ignore_errors=True)
+    checked = False
     try:
+        session_dir_ok()
+        checked = True
+        shutil.rmtree(tmp, ignore_errors=True)
         for rel in files:
             copy_engine_files(engine_path(root, rel), os.path.join(tmp, rel))
     except (OSError, ValueError) as e:
         shutil.rmtree(tmp, ignore_errors=True)
         run.emit("log", f"could not keep the {engine} session: {e}")
-        forget_session(name)
+        if checked:
+            try:
+                forget_session(name)
+            except OSError:
+                pass
         return
     finally:
-        for rel in files:
+        # Not while an engine process may still be about (see session_dir_ok).
+        for rel in files if checked else ():
             try:
                 remove_path(engine_path(root, rel))
             except (OSError, ValueError):
                 pass
-    shutil.rmtree(slot, ignore_errors=True)
-    os.rename(tmp, slot)
-    index = load_sessions()
-    index[name] = {"engine": engine, "id": session_id, "files": list(files),
-                   "setup": getattr(run, "session_setup", ""), "used": time.time()}
-    save_sessions(index)
+    try:
+        setup = run.session_setup
+        if run.session_setup_parts is not None and run.session_repo:
+            setup = session_setup(digest=guidance_digest(run.session_repo), **run.session_setup_parts)
+        shutil.rmtree(slot, ignore_errors=True)
+        os.rename(tmp, slot)
+        index = load_sessions()
+        index[name] = {"engine": engine, "id": session_id, "files": list(files),
+                       "setup": setup, "used": time.time()}
+        save_sessions(index)
+    except (OSError, ValueError) as e:
+        shutil.rmtree(tmp, ignore_errors=True)
+        run.emit("log", f"could not keep the {engine} session: {e}")
+        try:
+            forget_session(name)
+        except OSError:
+            pass
+        return
     run.emit("log", f"kept the {engine} session as {name}")
 
 
@@ -2726,6 +2877,8 @@ class TaskRun:
         self.session_name = None
         self.session = None
         self.session_setup = ""
+        self.session_setup_parts = None
+        self.session_repo = None
         self.skill_files = {}
         self.skill_dir = None
 
@@ -3010,17 +3163,25 @@ def vibe_env(run):
         # steered review shell must never find a key there.
         env["MISTRAL_API_KEY"] = key
         if can_push(run.task):
-            os.makedirs(VIBE_HOME, exist_ok=True)
-            env_file = os.path.join(VIBE_HOME, ".env")
+            env_file = os.path.join(VIBE_STATE, ".env")
             try:
-                with open(env_file, "w") as f:
+                # Vibe's home is the engine user's: an earlier attempt may
+                # have left a process there, or a link in place of the file.
+                # Root writes only a file of its own making, never through
+                # a link.
+                kill_engine_processes()
+                env_file = engine_path(VIBE_STATE, ".env", make=True)
+                remove_path(env_file)
+                fd = os.open(env_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(fd, "w") as f:
                     f.write(f"MISTRAL_API_KEY={key}\n")
-                os.chmod(env_file, 0o600)
-                # Vibe runs as the engine user and reads this file at
-                # start: a root-owned 0600 file makes it die on a
-                # PermissionError. The key is in its env anyway.
-                chown_to_engine(env_file, recursive=False)
-            except OSError as e:
+                    # Vibe runs as the engine user and reads this file at
+                    # start: a root-owned 0600 file makes it die on a
+                    # PermissionError. The key is in its env anyway.
+                    ids = engine_uid_gid()
+                    if ids:
+                        os.fchown(f.fileno(), ids[0], ids[1])
+            except (OSError, ValueError) as e:
                 run.emit("log", f"could not write {env_file}: {e}")
     if can_push(run.task) and run.agent.get("gitToken"):
         env["GH_TOKEN"] = run.agent["gitToken"]
@@ -3221,8 +3382,8 @@ def vibe_engine(run):
 def vibe_keep_session(run, resume_id):
     """After the run: store the session it wrote (the export names it) with
     the one it resumed, which a continued session may still refer to. Not
-    when the run broke: run_task drops the session then. Whatever is left
-    of the restored copy goes from Vibe's shared home either way."""
+    when the run broke: run_task drops the session then. Every journal left
+    in Vibe's shared home goes either way, chats' included."""
     export = getattr(run, "vibe_export", None) or {}
     sid = str(export.get("session_id") or "")
     if run.session_name and sid and getattr(run, "vibe_outcome", "error") != "error":
@@ -3231,13 +3392,25 @@ def vibe_keep_session(run, resume_id):
             files = vibe_session_files(resume_id) + files
         if files:
             session_store(run, "vibe", sid, VIBE_STATE, files)
-    if not run.session_name:
-        return
     # Not kept (the run broke) or already moved: nothing of it may stay.
-    left = (run.session or {}).get("files", []) + vibe_session_files(sid)
-    for rel in left:
+    try:
+        kill_engine_processes()  # none may change the paths below meanwhile
+    except OSError as e:
+        run.emit("log", f"could not clear Vibe's home of the session: {e}")
+        return
+    # Every journal, not only this session's: a run that broke before its
+    # export names none, and chats and warm-ups write theirs too. A later
+    # task, which may be some other piece of work, must find none of them.
+    try:
+        logs = engine_path(VIBE_STATE, os.path.join(VIBE_SESSION_LOGS, "x"))
+        kinds = os.listdir(os.path.dirname(logs))
+    except (OSError, ValueError):
+        kinds = []
+    for kind in kinds:
         try:
-            remove_path(engine_path(VIBE_STATE, rel))
+            d = engine_path(VIBE_STATE, os.path.join(VIBE_SESSION_LOGS, kind, "x"))
+            for entry in os.listdir(os.path.dirname(d)):
+                remove_path(os.path.join(os.path.dirname(d), entry))
         except (OSError, ValueError):
             pass
 
@@ -3694,6 +3867,8 @@ def codex_session_files(codex_home, thread_id):
     """The session (rollout) file codex wrote for thread_id, relative to its
     home; [] when there is none."""
     import glob
+    if not re.fullmatch(r"[A-Za-z0-9-]+", thread_id or ""):
+        return []
     found = glob.glob(os.path.join(codex_home, "sessions", "**", f"rollout-*-{thread_id}.jsonl"),
                       recursive=True)
     return [os.path.relpath(found[0], codex_home)] if len(found) == 1 else []
@@ -3824,6 +3999,8 @@ def codex_engine(run):
         files = codex_session_files(codex_home, state["thread_id"])
         if files:
             session_store(run, "codex", state["thread_id"], codex_home, files)
+        else:
+            run.emit("log", f"could not keep the codex session: no single rollout for {state['thread_id']!r}")
     note = codex_usage_note(state["usage"])
     if note:
         run.emit("log", note)
@@ -3936,7 +4113,7 @@ def run_task(mgr, agent, system, t):
         mgr.finish(tid, "failed", error=msg)
         return "failed"
     prompt = t["input"]
-    session, setup = None, ""
+    session, setup, setup_parts = None, "", None
     if t.get("source") and task_trigger(t):
         why = item_closed(agent, t)
         if why:
@@ -3948,7 +4125,10 @@ def run_task(mgr, agent, system, t):
             mgr.finish(tid, "failed", error=f"workspace preparation failed: {e}")
             return "error"
         if engine_name in SESSION_ENGINES and t.get("_session"):
-            setup = session_setup(engine_name, system, t.get("_guidance", True))
+            setup_parts = dict(engine=engine_name, system=system, guidance=t.get("_guidance", True),
+                               skills=skills_digest(mgr, t),
+                               model=f"{agent.get('model', '')}@{agent.get('accountId', '')}")
+            setup = session_setup(digest=t.get("_guidance_digest", ""), **setup_parts)
             try:
                 prune_sessions()
                 session = session_lookup(engine_name, t["_session"], setup)
@@ -3969,6 +4149,10 @@ def run_task(mgr, agent, system, t):
     if engine_name in SESSION_ENGINES:
         run.session_name, run.session = t.get("_session"), session
         run.session_setup = setup if t.get("_session") else ""
+        # Stored with the guidance as the run left it (session_store): the
+        # agent's own edits to it on its branch do not cost the next round
+        # its session.
+        run.session_setup_parts, run.session_repo = setup_parts, t.get("_repo_dir")
     # A CLI engine logs in with the shared account, not with the agent's own
     # API token: without one it cannot authenticate at all. Engines that are
     # not built in (the tests register their own) are exempt.
@@ -3989,7 +4173,10 @@ def run_task(mgr, agent, system, t):
         res = EngineResult("error", error=f"{type(e).__name__}: {e}")
     finally:
         cleanup_engine_home(run)  # credentials included: no token outlives its task
-    session_after_run(run, res.outcome)
+    try:
+        session_after_run(run, res.outcome)
+    except OSError as e:
+        mgr.emit("log", f"could not drop the session: {e}", task_id=tid)
     if res.outcome != "done":
         mgr.emit("error", res.error or f"task {res.outcome}", task_id=tid)
         mgr.finish(tid, "failed", error=res.error or res.outcome)
@@ -4074,8 +4261,12 @@ def main():
     os.makedirs(WS, exist_ok=True)
     # The engine user works here: it may create scratch and caches, but must
     # not read the root-owned files (strictly not recursive, see
-    # chown_to_engine). Older workspaces already have its caches.
-    chown_to_engine(WS, recursive=False)
+    # chown_to_engine). Older workspaces already have its caches. The
+    # workspace itself is root's, sticky and open to all: the engine creates
+    # what it needs, but cannot rename or remove what is root's (the session
+    # store, the worker's state, vibe-runs), say to swap the store for a
+    # directory root later hands over to it.
+    workspace_sticky()
     # The engine's build caches live under the workspace. vibe-runs stays
     # root's (its prompts too): only each run's export dir is handed over.
     cache = os.path.join(WS, ".cache")
@@ -4097,9 +4288,8 @@ def main():
     via = f"{agent['provider']}/{agent['model']}" + ("" if engine == "doppio" else f" via {engine}")
     log("worker starting:", agent["name"], f"({via})")
     mgr.emit("status", f"worker started: {agent['name']} ({via})")
-    kill_engine_processes()  # none from before a restart may touch the store
     try:
-        gone = prune_sessions()
+        gone = prune_sessions()  # kills the engine user's processes first
         if gone:
             mgr.emit("log", f"deleted {len(gone)} session(s) unused for {SESSION_KEEP_DAYS} days")
     except OSError as e:

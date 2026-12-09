@@ -1665,10 +1665,12 @@ def fast_forward_default(repo_dir, base):
         git(repo_dir, "update-ref", f"refs/heads/{base}", f"origin/{base}", check=False)
 
 
-def repo_guidance(repo_dir):
+def repo_guidance(repo_dir, preloaded=()):
     """The repo's agent/contributor guidance (AGENTS.md, CLAUDE.md,
     CONTRIBUTING.md at any depth, the root README) and the list of its other
-    Markdown files."""
+    Markdown files. Files in preloaded (paths from the repository root) are
+    ones the engine loads into its instructions by itself: only named here,
+    so they are not sent twice."""
     files = [f for f in git(repo_dir, "ls-files", "-z", check=False).split("\0") if f.lower().endswith(".md")]
     def wanted(f):
         name = os.path.basename(f).lower()
@@ -1676,6 +1678,9 @@ def repo_guidance(repo_dir):
     picked = sorted((f for f in files if wanted(f)), key=lambda f: (f.count("/"), f.lower()))
     parts, total = [], 0
     for f in picked:
+        if f in preloaded:
+            parts.append(f"--- {f} (already in your instructions: do not read it again) ---")
+            continue
         try:
             with open(os.path.join(repo_dir, f), errors="replace") as fh:
                 text = fh.read()
@@ -1697,6 +1702,19 @@ def repo_guidance(repo_dir):
         out.append(", ".join(listed))
     return "\n".join(out)
 
+
+# Codex and Vibe pay for their context on every step: each request resends
+# the whole conversation, every command's output included.
+CONTEXT_RULES_ENGINES = ("codex", "vibe")
+CONTEXT_RULES = """\
+Keep your context small: everything you read is sent again with every later step.
+- Read the parts of files you need (`rg -n`, `sed -n 'a,bp'`), not whole files, and do not read again what is already in this prompt or what you read before.
+- Combine related commands in one step, and cut long output (`| tail -n 40`, `| rg pattern`, `-q` flags).
+- Run the tests for what you changed first, the full suite once at the end."""
+# What Codex puts in its instructions by itself: the repository's root
+# AGENTS.md (it also loads those between the root and the working
+# directory, which is the root here).
+CODEX_PRELOADED = ("AGENTS.md",)
 
 # The CLI engines (vibe, codex, claude, qwen) open pull/merge requests with
 # gh / glab instead of Doppio's create_pr tool, so their playbooks say so.
@@ -1904,8 +1922,15 @@ def prepare_task(agent, t):
         ci = ci_results(agent, provider, repo, item)
         if ci:
             parts.append(ci)
+    engine = agent.get("engine") or "doppio"
+    if engine in CONTEXT_RULES_ENGINES:
+        parts.append(CONTEXT_RULES)
+    # What a resumed session gets instead (see run_task): the playbook, the
+    # workspace and the CI results, not the guidance it already has.
+    t["_session"] = session_name(agent, t, vars_["branch"], fork=bool(vars_["fork"]))
+    t["_resume_context"] = "\n\n".join(parts)
     if trigger != "mentions":
-        parts.append(repo_guidance(repo_dir))
+        parts.append(repo_guidance(repo_dir, CODEX_PRELOADED if engine == "codex" else ()))
     return "\n\n".join(parts)
 
 
@@ -2331,6 +2356,227 @@ def cleanup_engine_home(run):
         pass
 
 
+# ---------- engine sessions (codex, vibe) ----------
+#
+# A piece of work goes on in the session it started in: the issue an agent
+# implemented, then each round of feedback on its pull request, resume one
+# Codex/Vibe conversation instead of starting from scratch, so the persona,
+# the guidance and what the engine already read are not sent again. Each
+# session has a name (session_name): the branch for work the agent may push
+# (an issue and its pull request share the branch), the item for reviews
+# and mentions. Those answer only and hold no git token, so they never
+# resume a session that had one, and the other way round.
+#
+# Between tasks a session's files live in SESSION_DIR, which only the
+# worker (root) reads: restored into the task's engine home before the run,
+# moved back after it, so a task only ever sees its own session. Sessions
+# untouched for SESSION_KEEP_DAYS are deleted (prune_sessions).
+SESSION_ENGINES = ("codex", "vibe")
+SESSION_DIR = os.path.join(WS, ".engine-sessions")
+SESSION_KEEP_DAYS = 14
+# The engines summarize the conversation once it holds this many tokens:
+# every request resends the whole context, and a resumed session's first
+# request comes after the provider's prompt cache has expired.
+SESSION_COMPACT_TOKENS = 100000
+
+# The start of a resumed session's prompt: what is new since its last task.
+RESUME_NOTE = ("New activity on the work you did earlier in this session. Your instructions and "
+               "the repository guidance from before still apply. The workspace was refreshed for "
+               "this task (fetched, the branch below checked out): check the current state before "
+               "relying on what you saw earlier.")
+
+
+def session_name(agent, t, branch="", fork=False):
+    """The name of the session a git task runs in. Work the agent may push
+    is keyed by its branch, so an issue and the pull request opened from it
+    share one; a pull request from a fork (no branch of ours) by its number.
+    Reviews and mentions are read-only and keyed by the item."""
+    provider, repo, kind, num = parse_source(t["source"])
+    noun = "issue" if kind == "issues" else "pr"
+    if can_push(t):
+        where = f"branch-{branch}" if branch and not fork else f"{noun}{num}"
+        return f"write-{provider}-{repo.replace('/', '-')}-{where}"
+    return f"read-{provider}-{repo.replace('/', '-')}-{noun}{num}"
+
+
+def session_slot(name):
+    """The directory under SESSION_DIR that holds one session's files."""
+    import hashlib
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "-", name)[:100]
+    return os.path.join(SESSION_DIR, safe + "-" + hashlib.sha256(name.encode()).hexdigest()[:10])
+
+
+def session_dir_ok():
+    """Make SESSION_DIR a real directory of the worker's own, closed to
+    everyone else. The engine user owns the workspace above it and could
+    swap it for a link or a directory of its own (holding links to root's
+    files): anything else is thrown away, sessions included."""
+    if os.path.islink(SESSION_DIR) or (os.path.lexists(SESSION_DIR) and not os.path.isdir(SESSION_DIR)):
+        os.remove(SESSION_DIR)
+    elif os.path.isdir(SESSION_DIR) and os.lstat(SESSION_DIR).st_uid != os.geteuid():
+        shutil.rmtree(SESSION_DIR)
+    os.makedirs(SESSION_DIR, exist_ok=True)
+    os.chmod(SESSION_DIR, 0o700)
+
+
+def inside(path, base):
+    """Whether path, its links resolved, is below base."""
+    return os.path.realpath(path).startswith(os.path.realpath(base) + os.sep)
+
+
+def load_sessions():
+    """The session index: {name: {"engine", "id", "files", "used"}}."""
+    try:
+        with open(os.path.join(SESSION_DIR, "index.json")) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_sessions(index):
+    session_dir_ok()
+    p = os.path.join(SESSION_DIR, "index.json")
+    with open(p + ".tmp", "w") as f:
+        json.dump(index, f)
+    os.replace(p + ".tmp", p)
+
+
+def safe_rel(rel):
+    """Whether a stored relative path stays inside the directory it is
+    relative to."""
+    return bool(rel) and not os.path.isabs(rel) and ".." not in rel.split("/")
+
+
+def copy_engine_files(src, dst):
+    """Copy a file or tree the engine user wrote, never following its links
+    and refusing hardlinks (they could be another user's file): links are
+    copied as links. Raises ValueError on anything else odd."""
+    st = os.lstat(src)
+    if os.path.islink(src):
+        raise ValueError(f"{src} is a link")
+
+    def copy_file(s, d):
+        if os.lstat(s).st_nlink != 1:
+            raise ValueError(f"{s} is hardlinked")
+        return shutil.copy2(s, d, follow_symlinks=False)
+
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if os.path.isdir(src):
+        shutil.copytree(src, dst, symlinks=True, copy_function=copy_file, dirs_exist_ok=True)
+    elif st.st_mode & 0o170000 == 0o100000:
+        copy_file(src, dst)
+    else:
+        raise ValueError(f"{src} is not a file or directory")
+
+
+def session_lookup(engine, name):
+    """The stored session for name, when there is one for this engine and
+    all its files are still there; else None."""
+    session_dir_ok()
+    entry = load_sessions().get(name)
+    if not isinstance(entry, dict) or entry.get("engine") != engine or not entry.get("id"):
+        return None
+    slot = session_slot(name)
+    files = entry.get("files") or []
+    if not files or not all(safe_rel(f) and os.path.lexists(os.path.join(slot, f)) for f in files):
+        return None
+    return entry
+
+
+def session_restore(run, root):
+    """Copy the task's stored session into root (the engine's own session
+    location), owned by the engine user. Returns the engine's session id."""
+    entry, slot = run.session, session_slot(run.session_name)
+    for rel in entry["files"]:
+        dst = os.path.join(root, rel)
+        if not inside(os.path.join(slot, rel), SESSION_DIR):
+            raise ValueError(f"session file {rel!r} is not in the session store")
+        copy_engine_files(os.path.join(slot, rel), dst)
+        chown_to_engine(dst)
+        # The directories copy_engine_files created on the way are the
+        # engine's too: it writes into them as the session goes on.
+        d = os.path.dirname(dst)
+        while len(d) > len(root):
+            chown_to_engine(d, recursive=False)
+            d = os.path.dirname(d)
+    return entry["id"]
+
+
+def session_store(run, engine, session_id, root, files):
+    """Move a run's session files (paths relative to root) into its slot and
+    record them under the task's session name. The engine's copies go: a
+    later task, which may be some other piece of work, must not find them."""
+    name = run.session_name
+    slot = session_slot(name)
+    session_dir_ok()
+    tmp = slot + ".new"
+    shutil.rmtree(tmp, ignore_errors=True)
+    try:
+        for rel in files:
+            if not safe_rel(rel) or not inside(os.path.join(root, rel), root):
+                raise ValueError(f"bad session path {rel!r}")
+            copy_engine_files(os.path.join(root, rel), os.path.join(tmp, rel))
+    except (OSError, ValueError) as e:
+        shutil.rmtree(tmp, ignore_errors=True)
+        run.emit("log", f"could not keep the {engine} session: {e}")
+        forget_session(name)
+        return
+    finally:
+        for rel in files:
+            p = os.path.join(root, rel)
+            if os.path.isdir(p) and not os.path.islink(p):
+                shutil.rmtree(p, ignore_errors=True)
+            elif os.path.lexists(p):
+                os.remove(p)
+    shutil.rmtree(slot, ignore_errors=True)
+    os.rename(tmp, slot)
+    index = load_sessions()
+    index[name] = {"engine": engine, "id": session_id, "files": list(files), "used": time.time()}
+    save_sessions(index)
+    run.emit("log", f"kept the {engine} session as {name}")
+
+
+def forget_session(name):
+    """Delete a session and its files."""
+    index = load_sessions()
+    if index.pop(name, None) is not None:
+        save_sessions(index)
+    shutil.rmtree(session_slot(name), ignore_errors=True)
+
+
+def prune_sessions(now=None):
+    """Delete the sessions no task used for SESSION_KEEP_DAYS, and any slot
+    the index no longer knows. Returns the names deleted."""
+    if not os.path.isdir(SESSION_DIR):
+        return []
+    now = now or time.time()
+    index = load_sessions()
+    old = [n for n, e in index.items()
+           if not isinstance(e, dict) or now - (e.get("used") or 0) > SESSION_KEEP_DAYS * 86400]
+    for n in old:
+        index.pop(n, None)
+    if old:
+        save_sessions(index)
+    keep = {os.path.basename(session_slot(n)) for n in index}
+    for entry in os.listdir(SESSION_DIR):
+        if entry != "index.json" and entry not in keep:
+            p = os.path.join(SESSION_DIR, entry)
+            if os.path.isdir(p) and not os.path.islink(p):
+                shutil.rmtree(p, ignore_errors=True)
+            else:
+                os.remove(p)
+    return old
+
+
+def session_after_run(run, outcome):
+    """After a resumed run broke ("error": the engine, the API, a bad
+    session file), drop the session so the retry starts afresh."""
+    if run.session and outcome == "error":
+        forget_session(run.session_name)
+        run.emit("log", f"dropped the session {run.session_name}: the next attempt starts afresh")
+
+
 # What the engine inherits from the worker's environment: a whitelist, so a
 # secret that happens to sit there (now or by some later change) never
 # reaches a steered shell - the token a task needs is added back explicitly
@@ -2389,6 +2635,10 @@ class TaskRun:
         # the Doppio loop refuses its write tools (see execute_tool).
         self.readonly = task.get("kind") in ("review", "mention")
         self._home = None  # the per-task engine HOME, built on demand
+        # The named session the task runs in (codex, vibe; see
+        # session_name), and the stored one it resumes, if any.
+        self.session_name = None
+        self.session = None
         self.skill_files = {}
         self.skill_dir = None
 
@@ -2600,6 +2850,19 @@ VIBE_HOME = os.path.expanduser("~/.vibe")
 # includes the list of models the account's plan covers, which Vibe only
 # fetches during a run: without it a fresh container refuses those models.
 VIBE_STATE = os.path.join(WS, ".vibe-home")
+# Where Vibe journals its sessions, one directory per session id.
+VIBE_SESSION_LOGS = os.path.join("logs", "session")
+
+
+def vibe_session_files(session_id):
+    """The journal directory of a Vibe session, relative to VIBE_STATE; []
+    when there is none (or the id is not a plain id)."""
+    import glob
+    if not re.fullmatch(r"[A-Za-z0-9-]+", session_id or ""):
+        return []
+    found = [p for p in glob.glob(os.path.join(VIBE_STATE, VIBE_SESSION_LOGS, "*", session_id))
+             if os.path.isdir(p) and not os.path.islink(p)]
+    return [os.path.relpath(found[0], VIBE_STATE)] if len(found) == 1 else []
 
 
 def persist_vibe_home():
@@ -2683,11 +2946,12 @@ def vibe_env(run):
     return env
 
 
-def vibe_argv(run, prompt_file, out_dir, model, workdir=None, max_secs=None):
+def vibe_argv(run, prompt_file, out_dir, model, workdir=None, max_secs=None, resume_id=None):
     """The headless vibe invocation for one task: the prompt from a file, the
     streamed output format, auto-approve (the container is the sandbox), the
     model (None: Vibe's default), the turn and time limits, and the export dir
-    for the outcome and usage."""
+    for the outcome and usage. With resume_id the stored session goes on
+    (on the model it started with: --model only applies to new sessions)."""
     argv = [
         "vibe",
         "--prompt-file", prompt_file,
@@ -2696,7 +2960,9 @@ def vibe_argv(run, prompt_file, out_dir, model, workdir=None, max_secs=None):
         "--workdir", workdir or run.workdir,
         "--output-dir", out_dir,
     ]
-    if model:
+    if resume_id:
+        argv += ["--resume", resume_id]
+    elif model:
         argv += ["--model", model]
     if run.max_turns is not None:
         argv += ["--max-turns", str(run.max_turns)]
@@ -2841,20 +3107,58 @@ def vibe_engine(run):
     run_dir = os.path.join(VIBE_RUN_DIR, str(run.task["id"]))
     os.makedirs(run_dir, exist_ok=True)
     prompt_file = os.path.join(run_dir, "prompt.md")
-    with open(prompt_file, "w") as f:
-        # The persona and standing task go in the prompt, not in
-        # --system-prompt-file: that flag replaces Vibe's own instructions.
-        f.write((run.system or "").strip() + "\n\n" + run.prompt)
-    # The engine reads the prompt but does not get the run dir itself: only
-    # the export dirs are handed over (non-recursively, see the attempts).
-    os.chmod(prompt_file, 0o644)
     try:
         persist_vibe_home()
     except OSError as e:
         run.emit("log", f"could not keep Vibe's home in the workspace: {e}")
+    resume_id = session_restore(run, VIBE_STATE) if run.session else None
+    with open(prompt_file, "w") as f:
+        # The persona and standing task go in the prompt, not in
+        # --system-prompt-file: that flag replaces Vibe's own instructions.
+        # A resumed session has them already.
+        f.write(run.prompt if resume_id else (run.system or "").strip() + "\n\n" + run.prompt)
+    # The engine reads the prompt but does not get the run dir itself: only
+    # the export dirs are handed over (non-recursively, see the attempts).
+    os.chmod(prompt_file, 0o644)
     model = vibe_model_alias(run.agent)
-    code, err_tail, answer, export = vibe_attempt(run, prompt_file, os.path.join(run_dir, "out"), model)
-    if model and vibe_unknown_model(export):
+    try:
+        return vibe_run_attempts(run, run_dir, prompt_file, model, resume_id)
+    finally:
+        vibe_keep_session(run, resume_id)
+        # The export dir has a copy of the session journal: closed to the
+        # engine user from now on, so a later task cannot read this one's.
+        os.chmod(run_dir, 0o700)
+
+
+def vibe_keep_session(run, resume_id):
+    """After the run: store the session it wrote (the export names it) with
+    the one it resumed, which a continued session may still refer to. Not
+    when the run broke: run_task drops the session then. Whatever is left
+    of the restored copy goes from Vibe's shared home either way."""
+    export = getattr(run, "vibe_export", None) or {}
+    sid = str(export.get("session_id") or "")
+    if run.session_name and sid and getattr(run, "vibe_outcome", "error") != "error":
+        files = vibe_session_files(sid)
+        if resume_id and resume_id != sid:
+            files = vibe_session_files(resume_id) + files
+        if files:
+            session_store(run, "vibe", sid, VIBE_STATE, files)
+    if not run.session_name:
+        return
+    # Not kept (the run broke) or already moved: nothing of it may stay.
+    left = (run.session or {}).get("files", []) + vibe_session_files(sid)
+    for rel in left:
+        p = os.path.join(VIBE_STATE, rel)
+        if safe_rel(rel) and os.path.isdir(p) and not os.path.islink(p):
+            shutil.rmtree(p, ignore_errors=True)
+
+
+def vibe_run_attempts(run, run_dir, prompt_file, model, resume_id):
+    """The vibe runs for one task (see vibe_engine): the task itself, and
+    the retries an unknown model calls for (new sessions only)."""
+    code, err_tail, answer, export = vibe_attempt(run, prompt_file, os.path.join(run_dir, "out"), model,
+                                                  resume_id)
+    if model and not resume_id and vibe_unknown_model(export):
         # Refused before any model call, so nothing was spent. Vibe may just
         # not have the plan's model list yet (it fetches it during a run): a
         # tiny run fetches it, then the task runs again on the agent's model.
@@ -2871,6 +3175,7 @@ def vibe_engine(run):
         code, err_tail, answer, export = vibe_attempt(run, prompt_file,
                                                       os.path.join(run_dir, "out-default"), None)
     outcome, error, export = vibe_outcome(export, code, err_tail)
+    run.vibe_export, run.vibe_outcome = export, outcome
     note = vibe_usage_note(export)
     if note:
         run.emit("log", note)
@@ -2909,12 +3214,12 @@ def vibe_unknown_model(export):
             and "unknown model" in ((export.get("error") or {}).get("message") or "").lower())
 
 
-def vibe_attempt(run, prompt_file, out_dir, model):
+def vibe_attempt(run, prompt_file, out_dir, model, resume_id=None):
     """One vibe process: streams its output to the portal and returns (exit
     code, stderr tail, final answer, export)."""
     os.makedirs(out_dir, exist_ok=True)
     chown_to_engine(out_dir, recursive=False)  # the engine user writes the export there
-    argv = vibe_argv(run, prompt_file, out_dir, model)
+    argv = vibe_argv(run, prompt_file, out_dir, model, resume_id=resume_id)
     run.emit("log", "running: " + " ".join(argv))
     answer = ""
 
@@ -3183,8 +3488,19 @@ def qwen_engine(run):
 # if codex refreshed it during the task (ChatGPT refresh tokens are single-
 # use), the new copy goes back to the manager (codex_report_refresh).
 
-# Every task's ~/.codex/config.toml: no update check, no analytics.
-CODEX_CONFIG = "check_for_update_on_startup = false\n\n[analytics]\nenabled = false\n"
+# The most of one command's output that stays in codex's context: a long
+# log or a whole file would otherwise be resent with every later request of
+# the task.
+CODEX_TOOL_OUTPUT_TOKENS = 4000
+
+# Every task's ~/.codex/config.toml: no update check, compaction at
+# SESSION_COMPACT_TOKENS, the output cap, no analytics, no unused tools.
+CODEX_CONFIG = ("check_for_update_on_startup = false\n"
+                f"model_auto_compact_token_limit = {SESSION_COMPACT_TOKENS}\n"
+                f"tool_output_token_limit = {CODEX_TOOL_OUTPUT_TOKENS}\n\n"
+                "[analytics]\nenabled = false\n\n"
+                # Tools a headless task never uses, described on every request.
+                "[features]\ngoals = false\nsleep_tool = false\n")
 
 # An error text meaning the plan's usage limit (or the API's rate limit) was
 # hit: "limit", retried at a later git check.
@@ -3257,25 +3573,49 @@ def codex_report_refresh(run, auth_path):
         run.emit("log", "codex rewrote its login, but the manager kept the stored one")
 
 
-def codex_argv(run, last_file):
+def codex_argv(run, last_file, resume_id=None):
     """The headless codex invocation for one task: JSONL events, its sandbox
     and approval prompts off (the agent's container is the sandbox), no git
-    repo check (a chat runs in the workspace), no session files kept, the
-    task's directory, the model, and the file it writes its final message
-    to. The prompt goes on stdin ("-"). There is no turn limit: the task's
-    time limit applies."""
-    argv = ["codex", "exec", "--json", "--dangerously-bypass-approvals-and-sandbox",
-            "--skip-git-repo-check", "--ephemeral", "-C", run.workdir]
+    repo check (a chat runs in the workspace), the task's directory, the
+    model, and the file it writes its final message to. The prompt goes on
+    stdin ("-"). There is no turn limit: the task's time limit applies.
+
+    With resume_id, the stored session goes on (`exec resume`, which has no
+    -C: the process runs in the task's directory). Session files are kept
+    only for tasks with a session name (see session_name): a chat's
+    session is --ephemeral."""
+    argv = ["codex", "exec"]
+    if resume_id:
+        argv.append("resume")
+    argv += ["--json", "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check"]
+    if not run.session_name:
+        argv.append("--ephemeral")
+    if not resume_id:
+        argv += ["-C", run.workdir]
     model = (run.agent.get("model") or "").strip()
     if model:
         argv += ["-m", model]
-    return argv + ["-o", last_file, "-"]
+    argv += ["-o", last_file]
+    if resume_id:
+        argv.append(resume_id)
+    return argv + ["-"]
+
+
+def codex_session_files(codex_home, thread_id):
+    """The session (rollout) file codex wrote for thread_id, relative to its
+    home; [] when there is none."""
+    import glob
+    found = glob.glob(os.path.join(codex_home, "sessions", "**", f"rollout-*-{thread_id}.jsonl"),
+                      recursive=True)
+    return [os.path.relpath(found[0], codex_home)] if len(found) == 1 else []
 
 
 def codex_stream_event(run, ev, state):
     """Turn one codex JSONL event into portal events, keeping in state the
     latest agent message, the turn's failure and the usage."""
     kind = ev.get("type")
+    if kind == "thread.started":
+        state["thread_id"] = str(ev.get("thread_id") or "")
     if kind in ("item.started", "item.completed"):
         item = ev.get("item") or {}
         itype = item.get("type")
@@ -3364,13 +3704,16 @@ def codex_engine(run):
         run.emit("error", msg)
         return EngineResult("failed", error=msg)
     auth_path = codex_write_auth(run)
+    codex_home = os.path.join(run.engine_home(), ".codex")
+    resume_id = session_restore(run, codex_home) if run.session else None
     last_file = os.path.join(run.engine_home(), "last-message.md")
-    argv = codex_argv(run, last_file)
+    argv = codex_argv(run, last_file, resume_id)
     run.emit("log", "running: " + " ".join(argv))
     # The persona and standing task go in the prompt: codex keeps its own
     # instructions (there is no flag to add to them without replacing them).
-    prompt = (run.system or "").strip() + "\n\n" + run.prompt
-    state = {"answer": "", "completed": False, "failed": "", "usage": {}}
+    # A resumed session has them already.
+    prompt = run.prompt if resume_id else (run.system or "").strip() + "\n\n" + run.prompt
+    state = {"answer": "", "completed": False, "failed": "", "usage": {}, "thread_id": ""}
 
     def on_line(line):
         line = line.strip()
@@ -3388,6 +3731,10 @@ def codex_engine(run):
     finally:
         codex_report_refresh(run, auth_path)
     outcome, error = codex_outcome(code, state, err_tail)
+    if run.session_name and state["thread_id"] and outcome != "error":
+        files = codex_session_files(codex_home, state["thread_id"])
+        if files:
+            session_store(run, "codex", state["thread_id"], codex_home, files)
     note = codex_usage_note(state["usage"])
     if note:
         run.emit("log", note)
@@ -3500,6 +3847,7 @@ def run_task(mgr, agent, system, t):
         mgr.finish(tid, "failed", error=msg)
         return "failed"
     prompt = t["input"]
+    session = None
     if t.get("source") and task_trigger(t):
         why = item_closed(agent, t)
         if why:
@@ -3510,6 +3858,17 @@ def run_task(mgr, agent, system, t):
             mgr.emit("error", f"could not prepare the workspace: {type(e).__name__}: {e}", task_id=tid)
             mgr.finish(tid, "failed", error=f"workspace preparation failed: {e}")
             return "error"
+        if engine_name in SESSION_ENGINES and t.get("_session"):
+            try:
+                prune_sessions()
+                session = session_lookup(engine_name, t["_session"])
+            except OSError as e:
+                mgr.emit("log", f"could not read the stored sessions: {e}", task_id=tid)
+            if session:
+                # The session already holds the persona, the guidance and
+                # the work so far: send only what this task adds.
+                prompt = RESUME_NOTE + "\n\n" + t["_resume_context"] + "\n\n" + t["input"]
+                mgr.emit("log", f"resuming the {engine_name} session {t['_session']}", task_id=tid)
     elif not t.get("source"):
         prompt = CHAT_PLAYBOOK + "\n\nThe message:\n" + prompt
     mgr.emit("user", prompt, task_id=tid)
@@ -3517,6 +3876,8 @@ def run_task(mgr, agent, system, t):
     if assigned:
         report_status(mgr, agent, t, "in-progress")
     run = TaskRun(mgr, agent, system, t, prompt, task_workdir(t, agent))
+    if engine_name in SESSION_ENGINES:
+        run.session_name, run.session = t.get("_session"), session
     # A CLI engine logs in with the shared account, not with the agent's own
     # API token: without one it cannot authenticate at all. Engines that are
     # not built in (the tests register their own) are exempt.
@@ -3537,6 +3898,7 @@ def run_task(mgr, agent, system, t):
         res = EngineResult("error", error=f"{type(e).__name__}: {e}")
     finally:
         cleanup_engine_home(run)  # credentials included: no token outlives its task
+    session_after_run(run, res.outcome)
     if res.outcome != "done":
         mgr.emit("error", res.error or f"task {res.outcome}", task_id=tid)
         mgr.finish(tid, "failed", error=res.error or res.outcome)
@@ -3644,6 +4006,12 @@ def main():
     via = f"{agent['provider']}/{agent['model']}" + ("" if engine == "doppio" else f" via {engine}")
     log("worker starting:", agent["name"], f"({via})")
     mgr.emit("status", f"worker started: {agent['name']} ({via})")
+    try:
+        gone = prune_sessions()
+        if gone:
+            mgr.emit("log", f"deleted {len(gone)} session(s) unused for {SESSION_KEEP_DAYS} days")
+    except OSError as e:
+        mgr.emit("error", f"could not prune the stored sessions: {e}")
     again = reset_given_up(state)
     if again:
         save_state(state_path, state)

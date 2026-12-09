@@ -1865,6 +1865,41 @@ class PrepareTaskTest(Patched):
         self.assertIn("docs/design.md", text)  # listed, not inlined
         self.assertNotIn("--- docs/design.md", text)
 
+    def test_records_the_session_and_the_resume_context(self):
+        self.use({r"/repos/o/r/issues/7": {"title": "Add CI"}, r"/repos/o/r/pulls\?.*": []})
+        t = {"id": "t1", "kind": "assigned", "source": "github:o/r#issues:7@assigned"}
+        text = w.prepare_task(agent(), t)
+        self.assertEqual(t["_session"], "write-github-o-r-branch-bot/7-add-ci")
+        # A resumed session gets the playbook and the workspace, not the guidance again.
+        self.assertTrue(text.startswith(t["_resume_context"]))
+        self.assertIn("Your job: implement this issue", t["_resume_context"])
+        self.assertNotIn("AGENTS.md", t["_resume_context"])
+        self.use({r"/repos/o/r/pulls/8": {"base": {"ref": "main"}, "head": {"ref": "fix"}}})
+        t = {"id": "t2", "kind": "review", "source": "github:o/r#pull_requests:8@abc"}
+        w.prepare_task(agent(), t)
+        self.assertEqual(t["_session"], "read-github-o-r-pr8")
+
+    def test_codex_is_not_sent_the_agents_md_it_loads_itself(self):
+        self.use({r"/repos/o/r/issues/7": {"title": "Add CI"}, r"/repos/o/r/pulls\?.*": []})
+        t = {"id": "t1", "kind": "assigned", "source": "github:o/r#issues:7@assigned"}
+        text = w.prepare_task(agent(engine="codex"), t)
+        self.assertIn("--- AGENTS.md (already in your instructions: do not read it again) ---", text)
+        self.assertNotIn("Run make test.", text)
+        self.assertIn("--- pkg/CONTRIBUTING.md ---", text)  # not loaded by codex: still sent
+        self.assertIn("--- README.md ---", text)
+        # Vibe ignores AGENTS.md in an untrusted folder: it gets it inline.
+        text = w.prepare_task(agent(engine="vibe"), dict(t, id="t2"))
+        self.assertIn("--- AGENTS.md ---\nRun make test.", text)
+
+    def test_context_rules_for_codex_and_vibe_only(self):
+        self.use({r"/repos/o/r/issues/7": {"title": "Add CI"}, r"/repos/o/r/pulls\?.*": []})
+        for engine, want in (("codex", True), ("vibe", True), ("doppio", False), ("qwen-code", False)):
+            with self.subTest(engine=engine):
+                t = {"id": "t-" + engine, "kind": "assigned", "source": "github:o/r#issues:7@assigned"}
+                text = w.prepare_task(agent(engine=engine), t)
+                self.assertEqual(w.CONTEXT_RULES in text, want)
+                self.assertEqual(w.CONTEXT_RULES in t["_resume_context"], want)  # resumes keep them
+
     def test_clone_is_reused_and_local_default_branch_fast_forwarded(self):
         self.use({r"/repos/o/r/issues/7": {"title": "Add CI"}, r"/repos/o/r/pulls\?.*": []})
         w.prepare_task(agent(), {"id": "t1", "kind": "assigned", "source": "github:o/r#issues:7"})
@@ -2227,10 +2262,25 @@ def read(p):
     except OSError:
         return None
 argv = sys.argv[1:]
+def sessions():
+    out = {{}}
+    for d, _, fs in os.walk(os.path.join(home, 'sessions')):
+        for n in fs:
+            out[os.path.relpath(os.path.join(d, n), home)] = open(os.path.join(d, n)).read()
+    return out
+stdin = sys.stdin.read()
 with open(os.environ['FAKE_CODEX_CALLS'], 'a') as fh:
-    fh.write(json.dumps({{'argv': ['codex'] + argv, 'cwd': os.getcwd(), 'stdin': sys.stdin.read(),
+    fh.write(json.dumps({{'argv': ['codex'] + argv, 'cwd': os.getcwd(), 'stdin': stdin,
                          'gh_token': os.environ.get('GH_TOKEN'), 'api_key': os.environ.get('CODEX_API_KEY'),
-                         'auth': read('auth.json'), 'config': read('config.toml')}}) + '\\n')
+                         'auth': read('auth.json'), 'config': read('config.toml'),
+                         'sessions': sessions()}}) + '\\n')
+# Like codex: the session's rollout file, appended to on resume.
+tid = next((json.loads(l)['thread_id'] for l in {lines!r} if '"thread.started"' in l), None)
+if tid and '--ephemeral' not in argv:
+    d = os.path.join(home, 'sessions', '2026', '12', '09')
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, 'rollout-2026-12-09T00-00-00-' + tid + '.jsonl'), 'a') as fh:
+        fh.write(json.dumps({{'prompt': stdin}}) + '\\n')
 if {refresh!r} is not None:
     open(os.path.join(home, 'auth.json'), 'w').write({refresh!r})
 for line in {lines!r}:
@@ -3041,3 +3091,239 @@ class GiteaMiscTest(GiteaPatched):
         self.assertIn("gt pr create --no-input --head bot/7-add-ci --base main", text)
         self.assertIn("Closes #7", text)
         self.assertNotIn("curl", text)
+
+
+class SessionTest(unittest.TestCase):
+    """Named engine sessions: kept after a task, resumed by the next task on
+    the same work, root-only in between, dropped after a broken resume and
+    after SESSION_KEEP_DAYS."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="doppio-sessions-")
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        for k in ("FAKE_CODEX_SCRIPT", "FAKE_CODEX_CALLS", "FAKE_VIBE_SCRIPT", "FAKE_VIBE_CALLS"):
+            os.environ.pop(k, None)
+        patches = {
+            "ENGINE_ENV_ALLOW": w.ENGINE_ENV_ALLOW + ("FAKE_CODEX_CALLS", "FAKE_CODEX_SCRIPT",
+                                                      "FAKE_VIBE_CALLS", "FAKE_VIBE_SCRIPT"),
+            "ACCOUNT_PATH": os.path.join(self.tmp, "account.json"),
+            "SESSION_DIR": os.path.join(self.tmp, "sessions"),
+            "VIBE_HOME": os.path.join(self.tmp, "vibe-home"),
+            "VIBE_RUN_DIR": os.path.join(self.tmp, "vibe-runs"),
+            "VIBE_STATE": os.path.join(self.tmp, "ws-vibe-home"),
+            "report_status": lambda *a, **k: None,
+            "post_comment": lambda *a, **k: None,
+            "post_review": lambda *a, **k: "APPROVE",
+        }
+        for name, value in patches.items():
+            p = unittest.mock.patch.object(w, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.prepared = []
+
+        def prepare(agent_, t):
+            # What prepare_task records for the session (see its own tests).
+            t["_session"] = w.session_name(agent_, t, "bot/7-add-ci")
+            t["_resume_context"] = "PLAYBOOK"
+            self.prepared.append(t["id"])
+            return "PLAYBOOK\n\nGUIDANCE"
+        p = unittest.mock.patch.object(w, "prepare_task", prepare)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def codex(self, lines=CODEX_OK, code=0):
+        self.addCleanup(FakeCodex(self.tmp, lines, code).use())
+
+    def codex_calls(self):
+        with open(os.environ["FAKE_CODEX_CALLS"]) as f:
+            return [json.loads(l) for l in f if l.strip()]
+
+    def task(self, tid, source="github:o/r#issues:7@assigned", kind="assigned"):
+        return {"id": tid, "kind": kind, "title": "x", "input": "INPUT " + tid, "source": source}
+
+    def test_names(self):
+        a = agent()
+        issue = w.session_name(a, self.task("a"), "bot/7-add-ci")
+        pr = w.session_name(a, self.task("b", "github:o/r#pull_requests:9@t"), "bot/7-add-ci")
+        self.assertEqual(issue, "write-github-o-r-branch-bot/7-add-ci")
+        self.assertEqual(pr, issue)  # the issue and the PR opened from its branch share one
+        fork = w.session_name(a, self.task("c", "github:o/r#pull_requests:9@t"), "main", fork=True)
+        self.assertEqual(fork, "write-github-o-r-pr9")
+        # Read-only tasks never share a session with work that had a token.
+        review = w.session_name(a, self.task("d", "github:o/r#pull_requests:9@abc", "review"))
+        mention = w.session_name(a, self.task("e", "github:o/r#pull_requests:9@t", "mention"))
+        self.assertEqual(review, "read-github-o-r-pr9")
+        self.assertEqual(mention, review)
+        self.assertNotEqual(w.session_slot(issue), w.session_slot(review))
+
+    def test_codex_resumes_the_session_of_the_same_work(self):
+        self.codex()
+        a = agent(engine="codex", codexAuth="{}", model="gpt-x")
+        self.assertEqual(w.run_task(RunTaskMgr(), a, "sys persona", self.task("t1")), "done")
+        self.assertEqual(w.run_task(RunTaskMgr(), a, "sys persona", self.task("t2", "github:o/r#pull_requests:9@t")),
+                         "done")
+        first, second = self.codex_calls()
+        # First task: a new, persisted session with the whole prompt.
+        self.assertNotIn("--ephemeral", first["argv"])
+        self.assertNotIn("resume", first["argv"])
+        self.assertEqual(first["stdin"], "sys persona\n\nPLAYBOOK\n\nGUIDANCE\n\nINPUT t1")
+        self.assertEqual(first["sessions"], {})
+        self.assertIn(f"model_auto_compact_token_limit = {w.SESSION_COMPACT_TOKENS}", first["config"])
+        self.assertIn(f"tool_output_token_limit = {w.CODEX_TOOL_OUTPUT_TOKENS}", first["config"])
+        self.assertIn("[features]\ngoals = false\nsleep_tool = false", first["config"])
+        # Second task (the PR from the issue's branch): the same session goes
+        # on, restored into its fresh home, with only what is new.
+        self.assertEqual(second["argv"][:3], ["codex", "exec", "resume"])
+        self.assertEqual(second["argv"][-2:], ["th1", "-"])
+        self.assertNotIn("-C", second["argv"])
+        self.assertEqual(second["cwd"], WS_DIR)
+        self.assertEqual(second["stdin"], w.RESUME_NOTE + "\n\nPLAYBOOK\n\nINPUT t2")
+        self.assertEqual(list(second["sessions"].values()), ['{"prompt": "sys persona\\n\\nPLAYBOOK\\n\\nGUIDANCE\\n\\nINPUT t1"}\n'])
+        # Stored outside the engine's reach, with both turns in it.
+        entry = w.load_sessions()["write-github-o-r-branch-bot/7-add-ci"]
+        self.assertEqual((entry["engine"], entry["id"]), ("codex", "th1"))
+        with open(os.path.join(w.session_slot("write-github-o-r-branch-bot/7-add-ci"), entry["files"][0])) as f:
+            self.assertEqual(len(f.readlines()), 2)
+        self.assertEqual(os.stat(w.SESSION_DIR).st_mode & 0o777, 0o700)
+
+    def test_reviews_and_chats_do_not_resume_write_sessions(self):
+        self.codex()
+        a = agent(engine="codex", codexAuth="{}")
+        w.run_task(RunTaskMgr(), a, "sys", self.task("t1", "github:o/r#pull_requests:9@t"))
+        w.run_task(RunTaskMgr(), a, "sys", self.task("t2", "github:o/r#pull_requests:9@abc", "review"))
+        w.run_task(RunTaskMgr(), a, "sys", {"id": "t3", "kind": "manual", "title": "hi", "input": "hi"})
+        _, review, chat = self.codex_calls()
+        self.assertNotIn("resume", review["argv"])
+        self.assertEqual(review["sessions"], {})
+        self.assertTrue(review["stdin"].startswith("sys\n\n"))
+        self.assertIn("--ephemeral", chat["argv"])  # a chat keeps no session
+        self.assertEqual(sorted(w.load_sessions()), ["read-github-o-r-pr9", "write-github-o-r-branch-bot/7-add-ci"])
+
+    def test_a_broken_resume_drops_the_session(self):
+        self.codex()
+        a = agent(engine="codex", codexAuth="{}")
+        w.run_task(RunTaskMgr(), a, "sys", self.task("t1"))
+        self.codex(codex_failed("stream disconnected before completion"), 1)
+        mgr = RunTaskMgr()
+        self.assertEqual(w.run_task(mgr, a, "sys", self.task("t2")), "error")
+        self.assertEqual(w.load_sessions(), {})
+        self.assertTrue(any("next attempt starts afresh" in c for _, c in mgr.events))
+        self.codex()
+        w.run_task(RunTaskMgr(), a, "sys", self.task("t3"))
+        self.assertNotIn("resume", self.codex_calls()[-1]["argv"])
+
+    def test_a_usage_limit_keeps_the_session(self):
+        self.codex()
+        a = agent(engine="codex", codexAuth="{}")
+        w.run_task(RunTaskMgr(), a, "sys", self.task("t1"))
+        self.codex(codex_failed("You’ve hit your usage limit."), 1)
+        self.assertEqual(w.run_task(RunTaskMgr(), a, "sys", self.task("t2")), "limit")
+        self.assertIn("write-github-o-r-branch-bot/7-add-ci", w.load_sessions())
+
+    def test_another_engine_starts_afresh(self):
+        self.codex()
+        w.run_task(RunTaskMgr(), agent(engine="codex", codexAuth="{}"), "sys", self.task("t1"))
+        self.assertIsNone(w.session_lookup("vibe", "write-github-o-r-branch-bot/7-add-ci"))
+        self.assertIsNotNone(w.session_lookup("codex", "write-github-o-r-branch-bot/7-add-ci"))
+
+    def test_prune(self):
+        self.codex()
+        a = agent(engine="codex", codexAuth="{}")
+        w.run_task(RunTaskMgr(), a, "sys", self.task("t1"))
+        w.run_task(RunTaskMgr(), a, "sys", self.task("t2", "github:o/r#pull_requests:9@abc", "review"))
+        os.makedirs(os.path.join(w.SESSION_DIR, "stray"))
+        index = w.load_sessions()
+        index["read-github-o-r-pr9"]["used"] = time.time() - (w.SESSION_KEEP_DAYS + 1) * 86400
+        w.save_sessions(index)
+        self.assertEqual(w.prune_sessions(), ["read-github-o-r-pr9"])
+        self.assertEqual(sorted(os.listdir(w.SESSION_DIR)),
+                         sorted(["index.json", os.path.basename(w.session_slot("write-github-o-r-branch-bot/7-add-ci"))]))
+
+    def test_engine_files_are_copied_without_following_links(self):
+        src = os.path.join(self.tmp, "src")
+        os.makedirs(os.path.join(src, "d"))
+        secret = os.path.join(self.tmp, "secret")
+        with open(secret, "w") as f:
+            f.write("root only")
+        os.symlink(secret, os.path.join(src, "d", "link"))
+        w.copy_engine_files(src, os.path.join(self.tmp, "dst"))
+        self.assertTrue(os.path.islink(os.path.join(self.tmp, "dst", "d", "link")))
+        with self.assertRaises(ValueError):
+            w.copy_engine_files(os.path.join(src, "d", "link"), os.path.join(self.tmp, "dst2"))
+        os.link(secret, os.path.join(src, "hard"))
+        with self.assertRaises(ValueError):
+            w.copy_engine_files(src, os.path.join(self.tmp, "dst3"))
+        self.assertFalse(w.safe_rel("../x"))
+        self.assertFalse(w.safe_rel("/etc/passwd"))
+
+    def test_a_store_swapped_by_the_engine_is_not_used(self):
+        self.codex()
+        a = agent(engine="codex", codexAuth="{}")
+        w.run_task(RunTaskMgr(), a, "sys", self.task("t1"))
+        name = "write-github-o-r-branch-bot/7-add-ci"
+        # The engine's own store: an index naming a slot that links elsewhere.
+        secret = os.path.join(self.tmp, "secret")
+        os.makedirs(secret)
+        fake = os.path.join(self.tmp, "fake-store")
+        os.makedirs(fake)
+        with open(os.path.join(fake, "index.json"), "w") as f:
+            json.dump({name: {"engine": "codex", "id": "th1", "files": ["x"], "used": time.time()}}, f)
+        os.symlink(secret, os.path.join(fake, os.path.basename(w.session_slot(name))))
+        with open(os.path.join(secret, "x"), "w") as f:
+            f.write("root only")
+        shutil.rmtree(w.SESSION_DIR)
+        os.symlink(fake, w.SESSION_DIR)
+        self.assertIsNone(w.session_lookup("codex", name))
+        self.assertFalse(os.path.islink(w.SESSION_DIR))
+        # A slot that resolves outside the store is refused at restore.
+        os.symlink(secret, w.session_slot(name))
+        run = w.TaskRun(RunTaskMgr(), a, "sys", self.task("t2"), "p", WS_DIR)
+        run.session_name, run.session = name, {"id": "th1", "files": ["x"]}
+        with self.assertRaises(ValueError):
+            w.session_restore(run, os.path.join(self.tmp, "home"))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "home", "x")))
+
+    def vibe(self, sid):
+        """A fake vibe that journals session sid (in Vibe's home, like the
+        real one) and names it in its export."""
+        export = {"outcome": "finished", "session_id": sid, "usage": {}}
+        fv = FakeVibe(self.tmp, [(['{"type":"message","role":"assistant","content":[{"type":"text","text":"ok"}]}'],
+                                  0, export)])
+        with open(fv.script) as f:
+            body = f.read()
+        journal = os.path.join(w.VIBE_STATE, "logs", "session", "unified", sid)
+        body = body.replace("import json, os, sys\n", "import json, os, sys\n"
+                            f"seen = sorted(os.listdir({os.path.dirname(journal)!r})) "
+                            f"if os.path.isdir({os.path.dirname(journal)!r}) else []\n"
+                            f"os.makedirs({journal!r}, exist_ok=True)\n"
+                            f"open(os.path.join({journal!r}, 'journal.jsonl'), 'a').write('turn\\n')\n"
+                            f"open({os.path.join(self.tmp, 'vibe-seen.jsonl')!r}, 'a').write(json.dumps(seen) + '\\n')\n", 1)
+        with open(fv.script, "w") as f:
+            f.write(body)
+        self.addCleanup(fv.use())
+        return fv
+
+    def test_vibe_resumes_the_session_of_the_same_work(self):
+        a = agent(engine="vibe", accountToken="k", model="mistral-large")
+        fv = self.vibe("s1")
+        self.assertEqual(w.run_task(RunTaskMgr(), a, "sys persona", self.task("t1")), "done")
+        first = fv.recorded()[-1]
+        self.assertNotIn("--resume", first["argv"])
+        self.assertIn("--model", first["argv"])
+        # Moved out of Vibe's shared home into the store.
+        self.assertFalse(os.path.exists(os.path.join(w.VIBE_STATE, "logs", "session", "unified", "s1")))
+        fv = self.vibe("s1")
+        self.assertEqual(w.run_task(RunTaskMgr(), a, "sys persona", self.task("t2")), "done")
+        second = fv.recorded()[-1]
+        self.assertEqual(second["argv"][second["argv"].index("--resume") + 1], "s1")
+        self.assertNotIn("--model", second["argv"])
+        with open(second["argv"][second["argv"].index("--prompt-file") + 1]) as f:
+            self.assertEqual(f.read(), w.RESUME_NOTE + "\n\nPLAYBOOK\n\nINPUT t2")
+        with open(os.path.join(self.tmp, "vibe-seen.jsonl")) as f:
+            seen = [json.loads(l) for l in f]
+        self.assertEqual(seen, [[], ["s1"]])  # restored for the resume only
+        entry = w.load_sessions()["write-github-o-r-branch-bot/7-add-ci"]
+        with open(os.path.join(w.session_slot("write-github-o-r-branch-bot/7-add-ci"), entry["files"][0],
+                               "journal.jsonl")) as f:
+            self.assertEqual(f.read(), "turn\nturn\n")
+        self.assertFalse(os.path.exists(os.path.join(w.VIBE_STATE, "logs", "session", "unified", "s1")))

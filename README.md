@@ -185,12 +185,40 @@ openai -m <model>`, prompt on stdin, the endpoint's URL and key passed in
 `OPENAI_BASE_URL`/`OPENAI_API_KEY`), logged in with the
 OpenAI-compatible endpoint account — meant for a
 local LLM behind such an API, and **Codex CLI** (`codex exec --json
---dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --ephemeral
+--dangerously-bypass-approvals-and-sandbox --skip-git-repo-check
 -C <repo> -m <model> -o <file> -`, prompt on stdin), logged in with a ChatGPT
 account. Claude Code is listed in the agent form and will become selectable
 when it's added; the agent image already ships it, with `gh`, `glab` and `gt`
 (Gitea's CLI) to open pull/merge requests. Whatever the engine, the worker handles the git side: triggers,
 workspace, guidance and posting the answer.
+
+### Sessions (Codex, Vibe)
+
+With Codex and Vibe, a piece of work keeps one engine session. An agent
+that implements an issue goes on in the same session for each round of
+feedback on the pull request it opened, so the persona, the repository
+guidance and what it already read are not sent again: the resumed session
+gets only the playbook, the workspace, the CI results and the new comments
+(`codex exec resume <id>`, `vibe --resume <id>`). Sessions are named after
+the work: `write-<provider>-<owner>-<repo>-branch-<branch>` for tasks that
+may push (an issue and the pull request from its branch share one),
+`read-<provider>-<owner>-<repo>-pr<N>` or `…-issue<N>` for reviews and
+mentions. Read-only tasks hold no git token, so they never resume a session
+that had one.
+
+Between tasks the sessions live in the workspace's `.engine-sessions`,
+which only the worker (root) reads: a task gets its own session restored
+into its engine home and it is moved back afterwards. A session no task used
+for 14 days is deleted, and so is one whose resumed run broke (the retry
+starts afresh). Both engines summarize the conversation once it reaches
+100k tokens, because every request resends the whole context. The Doppio
+loop and Qwen Code start every task from scratch.
+
+For the same reason the worker keeps their context lean: their prompt asks
+them to read only the parts of files they need and to cut long output;
+Codex keeps at most 4,000 tokens of each command's output
+(`tool_output_token_limit`), runs without its `goals` and `sleep_tool`
+tools, and is not sent the root `AGENTS.md`, which it loads by itself.
 
 The Doppio loop calls the model's tools with the provider's built-in tool
 calling (OpenAI-compatible `tools`/`tool_calls`, Anthropic

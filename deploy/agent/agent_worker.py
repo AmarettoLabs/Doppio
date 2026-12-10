@@ -2742,9 +2742,9 @@ def session_store(run, engine, session_id, root, files):
         for rel in files:
             copy_engine_files(engine_path(root, rel), os.path.join(tmp, rel))
     except (OSError, ValueError) as e:
-        shutil.rmtree(tmp, ignore_errors=True)
         run.emit("log", f"could not keep the {engine} session: {e}")
-        if checked:
+        if checked:  # the store is not touched unless the check passed
+            shutil.rmtree(tmp, ignore_errors=True)
             try:
                 forget_session(name)
             except OSError:

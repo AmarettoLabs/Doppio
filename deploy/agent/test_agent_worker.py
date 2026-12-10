@@ -3485,8 +3485,12 @@ class SessionTest(unittest.TestCase):
 
         def survivor():
             raise OSError("engine processes still running: [42]")
-        with unittest.mock.patch.object(w, "kill_engine_processes", survivor):
+        tmp = w.session_slot(run.session_name) + ".new"
+        os.makedirs(tmp)
+        with unittest.mock.patch.object(w, "kill_engine_processes", survivor), \
+                unittest.mock.patch.object(w.shutil, "rmtree", side_effect=AssertionError("store touched")):
             w.session_store(run, "vibe", "s", root, ["s"])
+        self.assertTrue(os.path.isdir(tmp))  # nothing in the store is touched either
         self.assertTrue(os.path.exists(os.path.join(root, "s", "j")))
         self.assertNotIn("write:github:o/r:branch:b", w.load_sessions())
 
